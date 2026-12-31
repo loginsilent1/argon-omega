@@ -85,11 +85,15 @@ You can also download/select models from the in-app **🧠 Models** panel.
 Downloads go to `models/` (git-ignored), resume via `.part` files, and are
 renamed atomically — an interrupted download never corrupts the model file.
 
-You also need the **`llama-server`** binary from
-[llama.cpp](https://github.com/ggml-org/llama.cpp): put it in `PATH`, in
-`./bin/`, or set `ARGON_LLAMA_BIN`. `setup_phone.sh` tries Termux's package
-and prints build instructions. **Without it, the chatbot still runs** in
-instant mode (below).
+You also need the **AI engine** (llama.cpp). Preferred, PocketPal-style: the
+**`llama-cpp-python`** package runs the engine in-process — the setup
+scripts install it (`pip install llama-cpp-python`), and if a model is
+downloaded but no engine is present yet, the Models page shows an
+**Install AI engine** button that does the same one-tap pip install.
+Alternative: the **`llama-server`** binary from
+[llama.cpp](https://github.com/ggml-org/llama.cpp) — put it in `PATH`, in
+`./bin/`, or set `ARGON_LLAMA_BIN`. **Without any engine, the chatbot
+still runs** in instant mode (below).
 
 ## How it stays fast on 1 GB RAM
 

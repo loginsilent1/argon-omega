@@ -33,6 +33,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -1613,22 +1614,31 @@ def _try_personal_command(clean: str) -> tuple[str, str] | None:
 
 _download_state = {"running": False, "file": None, "done": 0, "total": 0, "error": None}
 _download_lock = threading.Lock()
+_engine_install_state = {"running": False, "ok": None, "error": None, "tail": ""}
+_engine_install_lock = threading.Lock()
 
 
 def _engine_pref() -> str:
     return (os.environ.get("ARGON_ENGINE") or "auto").strip().lower()
 
 
-def _has_llama_cpp() -> bool:
-    """True when the llama-cpp-python bindings (the same native llama.cpp
-    library PocketPal embeds inside its app) are importable."""
-    if _engine_pref() == "server":
-        return False
+def _llama_cpp_importable() -> bool:
+    """Raw import check for the llama-cpp-python bindings, ignoring the
+    ARGON_ENGINE preference (used to verify a fresh engine install)."""
     try:
         import llama_cpp  # noqa: F401
         return True
     except Exception:
         return False
+
+
+def _has_llama_cpp() -> bool:
+    """True when the llama-cpp-python bindings (the same native llama.cpp
+    library PocketPal embeds inside its app) are importable and the user
+    has not forced the external llama-server binary."""
+    if _engine_pref() == "server":
+        return False
+    return _llama_cpp_importable()
 
 
 def _engine_kind(has_local=None, has_binary=None) -> str:
@@ -1697,12 +1707,24 @@ def _find_llama_bin() -> str | None:
     env = os.environ.get("ARGON_LLAMA_BIN")
     candidates = [env] if env else []
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    home = os.path.expanduser("~")
     candidates += [
         os.path.join(BASE_DIR, "bin", exe),
+        os.path.join(BASE_DIR, "llama", exe),
         os.path.join(BASE_DIR, exe),
         shutil.which("llama-server"),
         shutil.which("llama-server.exe"),
+        os.path.join(home, ".local", "bin", exe),
+        "/usr/local/bin/" + exe,
+        "/opt/homebrew/bin/" + exe,
     ]
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates += [
+            os.path.join(local, "Microsoft", "WinGet", "Links", exe) if local else "",
+            os.path.join(home, "scoop", "shims", exe),
+            r"C:\ProgramData\chocolatey\bin\\" + exe,
+        ]
     for cand in candidates:
         if cand and os.path.isfile(cand):
             return cand
@@ -1805,7 +1827,8 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
                 if not _find_llama_bin():
                     return False, base, (
                         f"llama.cpp in-process engine failed to load the model ({exc}). "
-                        "Try the smaller phone model, or run setup_phone.sh."
+                        "Try the smaller phone model, or reinstall the engine: "
+                        "pip install llama-cpp-python."
                     )
                 # fall through to the llama-server binary below
         if _llama_proc is not None and _llama_proc.poll() is None and _loaded_file == base:
@@ -1816,8 +1839,11 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
             if _llama_healthy() and _loaded_file == base:
                 return True, base, None
             return False, base, (
-                "Model found, but the llama-server program is missing. "
-                "Run setup_phone.sh (phone) or setup_pc — see README.md."
+                "Model found, but no AI engine is installed yet, so the model "
+                "cannot run. Open Models and tap 'Install AI engine' (one-tap "
+                "install of llama-cpp-python), or run: pip install "
+                "llama-cpp-python — or drop a llama-server binary into the "
+                "bin folder next to app.py. Until then: instant-mode replies."
             )
         _stop_llama_locked()
         threads = str(max(1, min(4, os.cpu_count() or 2)))
@@ -2393,6 +2419,7 @@ def status_view() -> dict:
         "llama_binary": bool(_find_llama_bin()),
         "llama_cpp_local": _has_llama_cpp(),
         "engine": _engine_kind(_has_llama_cpp(), bool(_find_llama_bin())),
+        "engine_install": dict(_engine_install_state),
         "llama_version": _llama_version(),
         "installed": [m["file"] for m in _models_view() if m["installed"]],
         "ram_mb_detected": round(ram, 0) if ram else None,
@@ -2441,6 +2468,66 @@ def _start_download(file_value: str, token: str = "") -> dict:
 
     threading.Thread(target=_work, daemon=True).start()
     return {"started": entry["file"], "size_mb": entry["size_mb"]}
+
+
+def _pip_install_engine() -> tuple[int, str]:
+    """pip-install the in-process llama.cpp engine (llama-cpp-python) into
+    this Python environment. Returns (exit_code, output_tail). Kept as a
+    separate function so tests can stub the slow/network part."""
+    cmd = [sys.executable, "-m", "pip", "install",
+           "--disable-pip-version-check", "llama-cpp-python"]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+        return proc.returncode, (proc.stdout or "")[-1500:]
+    except Exception as exc:  # e.g. pip itself is missing
+        return 1, f"could not run pip: {exc}"
+
+
+def _engine_install_worker() -> None:
+    try:
+        rc, tail = _pip_install_engine()
+        with _engine_install_lock:
+            _engine_install_state["tail"] = tail
+        if rc == 0 and _llama_cpp_importable():
+            with _engine_install_lock:
+                _engine_install_state["ok"] = True
+                _engine_install_state["error"] = None
+        elif rc == 0:
+            with _engine_install_lock:
+                _engine_install_state["ok"] = False
+                _engine_install_state["error"] = (
+                    "pip finished, but llama_cpp still cannot be imported by this "
+                    "Python. Try in a terminal: pip install llama-cpp-python — "
+                    "or place a llama-server binary in the bin folder.")
+        else:
+            with _engine_install_lock:
+                _engine_install_state["ok"] = False
+                _engine_install_state["error"] = (
+                    f"pip install failed (exit {rc}). It needs network access, "
+                    "and on some systems a C++ compiler/CMake. Alternative: "
+                    "download a llama-server binary and put it in the bin "
+                    "folder next to app.py (see README.md).")
+    except Exception as exc:
+        with _engine_install_lock:
+            _engine_install_state["ok"] = False
+            _engine_install_state["error"] = str(exc)
+    finally:
+        with _engine_install_lock:
+            _engine_install_state["running"] = False
+
+
+def _start_engine_install() -> dict:
+    """Start a background pip install of llama-cpp-python — the one-tap fix
+    for 'model found, but no AI engine is installed yet'."""
+    with _engine_install_lock:
+        if _engine_install_state["running"]:
+            return {"error": "engine install already running",
+                    "state": dict(_engine_install_state)}
+        _engine_install_state.update({"running": True, "ok": None,
+                                      "error": None, "tail": ""})
+    threading.Thread(target=_engine_install_worker, daemon=True).start()
+    return {"started": True}
 
 
 # ------------------------------------------------------------------- HTTP --
@@ -2925,6 +3012,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button type="button" class="mf-item" data-filter="group"><span class="mf-check"></span><span>Group by Model Type</span><span class="mf-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span></button>
         <div class="mf-sep"></div>
         <button type="button" class="mf-item" id="modelsResetBtn"><span class="mf-check"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 0 1 9-9 9.7 9.7 0 0 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.7 9.7 0 0 1-6.7-2.7L3 16"/><path d="M8 16H3v5"/></svg></span><span>Reset Models List</span></button>
+      </div>
+      <div class="card hidden" id="engineCard">
+        <h3>AI engine missing</h3>
+        <p class="muted" id="engineCardText">A model is downloaded, but no llama.cpp engine is installed yet — so the model can't run and chats fall back to instant mode. Install the engine (one tap):</p>
+        <button id="engineInstallBtn" type="button">Install AI engine</button>
+        <p class="muted hidden" id="engineInstallStatus"></p>
       </div>
       <div id="modelsSections"><div class="side-empty">Loading models…</div></div>
       <p class="muted" id="uploadStatus"></p>
@@ -3452,10 +3545,11 @@ async function refreshStatus() {
   const sPathEl = $('sStorage'); if (sPathEl && stg.path) sPathEl.title = stg.path;
   set('sModel', s.model_loaded || modelName || 'none downloaded');
   set('sRec', s.recommended_model || '–');
-  set('sLlama', s.llama_binary ? 'found' : 'not found');
+  set('sLlama', s.llama_binary ? 'found' : (s.llama_cpp_local ? 'not needed (in-process engine)' : 'not found'));
   set('sEngine', s.engine || '—');
+  paintEngineCard(s);
   set('infoModel', s.model_loaded || s.selected || 'none (instant replies)');
-  set('infoEngine', s.engine === 'instant' ? 'instant mode — no engine found (see setup scripts)' : (s.engine || 'llama-server') + ' ✓');
+  set('infoEngine', s.engine === 'instant' ? 'instant mode — no engine found (install via Models > Install AI engine)' : (s.engine || 'llama-server') + ' ✓');
   set('infoKb', s.kb_facts ? (s.kb_facts.toLocaleString() + ' facts') : '–');
   set('infoLlama', s.llama_version ? 'llama.cpp ' + s.llama_version
       : (s.llama_binary || s.llama_cpp_local ? 'llama.cpp (engine found)' : 'llama.cpp — engine not found'));
@@ -3463,6 +3557,49 @@ async function refreshStatus() {
   set('sMem', (s.personal_memories || 0) + ' memories');
   set('sUptime', fmtUptime(s.uptime_s));
   set('sOrigin', location.origin);
+}
+
+/* -------- AI engine installer (model found but engine missing) -------- */
+let enginePollTimer = null;
+function paintEngineCard(s) {
+  const card = $('engineCard'); if (!card || !s) return;
+  const inst = s.engine_install || {};
+  const hasEngine = !!(s.llama_binary || s.llama_cpp_local);
+  const needCard = !hasEngine && !!(((s.installed && s.installed.length) || inst.running || inst.error));
+  card.classList.toggle('hidden', !needCard);
+  if (!needCard) {
+    if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
+    return;
+  }
+  const btn = $('engineInstallBtn'), st = $('engineInstallStatus');
+  if (inst.running) {
+    btn.disabled = true;
+    btn.textContent = 'Installing AI engine…';
+    st.classList.remove('hidden');
+    st.textContent = 'Installing llama-cpp-python — the first install downloads and builds the engine, which can take a few minutes. Keep this page open.';
+    if (!enginePollTimer) enginePollTimer = setInterval(() => { refreshStatus(); }, 3000);
+  } else {
+    btn.disabled = false;
+    btn.textContent = 'Install AI engine';
+    if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
+    if (inst.ok) {
+      card.classList.add('hidden');
+      toast('AI engine installed — your model can run now');
+    } else if (inst.error) {
+      st.classList.remove('hidden');
+      st.textContent = 'Install failed: ' + inst.error;
+    } else {
+      st.classList.add('hidden');
+    }
+  }
+}
+{
+  const b = $('engineInstallBtn');
+  if (b) b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Installing AI engine…';
+    try { await (await fetch('/api/engine/install', {method: 'POST'})).json(); } catch (_) {}
+    refreshStatus();
+  };
 }
 
 /* ---------------- views & sidebar drawer ---------------- */
@@ -4458,6 +4595,7 @@ async function loadModels() {
   data._selected = st ? st.selected : null;
   modelsDataCache = data;
   renderModels();
+  if (st) paintEngineCard(st);
 }
 function renderModelsFilterMenu() {
   document.querySelectorAll('#modelsFilterMenu .mf-item[data-filter]').forEach(it => {
@@ -6118,6 +6256,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/model/download":
             result = _start_download(str(data.get("file", "")), str(data.get("token") or ""))
             self._json(result, 400 if "error" in result else 200)
+        elif path == "/api/engine/install":
+            result = _start_engine_install()
+            self._json(result, 400 if "error" in result else 200)
         elif path == "/api/settings":
             self._handle_settings(data)
         elif path == "/api/model/offload":
@@ -6141,7 +6282,7 @@ def main() -> None:
     print(f"[Saathi Pal] chat at http://127.0.0.1:{PORT}/  (bind {HOST}:{PORT})", flush=True)
     print(f"[Saathi Pal] RAM detected: {int(ram)} MB; recommended model: {rec['id']} ({rec['file']})", flush=True)
     print(f"[Saathi Pal] installed models: {installed or 'none — instant mode until you download one'}", flush=True)
-    print(f"[Saathi Pal] llama-server binary: {_find_llama_bin() or 'not found (see setup scripts)'}", flush=True)
+    print(f"[Saathi Pal] llama-server binary: {_find_llama_bin() or 'not found (install from Models > Install AI engine, or see README)'}", flush=True)
     print(f"[Saathi Pal] AI engine: {_engine_kind()}", flush=True)
     try:
         server.serve_forever()

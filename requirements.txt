@@ -1,5 +1,12 @@
-# Argon Lite Chatbot has NO third-party dependencies.
-# Everything (HTTP server, UI, math, downloads) uses the Python standard library,
-# so it runs on a 1 GB RAM phone with a bare Termux Python install.
-# Model weights (GGUF) and the llama-server binary are fetched separately by
-# download_models.py / the setup scripts — they are not pip packages.
+# Saathi Pal core (app.py) needs NO third-party packages: the HTTP server,
+# UI, math, model downloads and the knowledge base are all Python standard
+# library, so it runs anywhere Python 3.9+ does.
+#
+# The ONE optional extra is the AI engine that runs downloaded GGUF models:
+#   llama-cpp-python — PocketPal-style in-process llama.cpp (no separate
+#   llama-server process needed).
+# The setup scripts (setup.sh / setup.bat / setup_phone.sh) install it for
+# you, and the app's Models page has an "Install AI engine" button that runs
+# the same pip install. Without it — and without a llama-server binary in
+# ./bin/ — Saathi Pal runs in instant mode (greetings/math/facts).
+llama-cpp-python

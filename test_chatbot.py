@@ -203,6 +203,125 @@ class EngineKindTest(unittest.TestCase):
                 os.environ["ARGON_ENGINE"] = old
 
 
+class EngineInstallTest(unittest.TestCase):
+    """Regression for 'model found, but the llama-server program is
+    missing': the error must point at the one-tap in-app engine install,
+    binary search must cover ./bin and ./llama, and the background pip
+    installer state machine must work with pip stubbed out."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._orig_dir, self._orig_sel = app.MODELS_DIR, app._selected_file
+        self._orig_base = app.BASE_DIR
+        self._orig_proc = app._llama_proc
+        self._orig_env_model = os.environ.pop("ARGON_MODEL", None)
+        self._orig_env_pref = os.environ.pop("ARGON_ENGINE", None)
+        self._orig_state = dict(app._engine_install_state)
+        self._orig_pip = app._pip_install_engine
+        self._orig_importable = app._llama_cpp_importable
+        self._orig_has = app._has_llama_cpp
+        self._orig_find = app._find_llama_bin
+        self._orig_healthy = app._llama_healthy
+        app.MODELS_DIR = self._tmp.name
+        app._selected_file = None
+        app._llama_proc = None
+        app._engine_install_state.update(
+            {"running": False, "ok": None, "error": None, "tail": ""})
+        self.addCleanup(self._reset)
+
+    def _reset(self):
+        app.MODELS_DIR, app._selected_file = self._orig_dir, self._orig_sel
+        app.BASE_DIR = self._orig_base
+        app._llama_proc = self._orig_proc
+        app._engine_install_state.update(self._orig_state)
+        app._pip_install_engine = self._orig_pip
+        app._llama_cpp_importable = self._orig_importable
+        app._has_llama_cpp = self._orig_has
+        app._find_llama_bin = self._orig_find
+        app._llama_healthy = self._orig_healthy
+        for key, val in (("ARGON_MODEL", self._orig_env_model),
+                         ("ARGON_ENGINE", self._orig_env_pref)):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+
+    def _sparse_model(self):
+        path = os.path.join(self._tmp.name, "qwen2.5-0.5b-instruct-q4_k_m.gguf")
+        with open(path, "wb") as fh:
+            fh.truncate(60_000_000)  # sparse: instant, passes the >50MB check
+        return path
+
+    def test_missing_engine_message_points_to_install_button(self):
+        self._sparse_model()
+        app._has_llama_cpp = lambda: False
+        app._find_llama_bin = lambda: None
+        app._llama_healthy = lambda: False
+        ok, base, err = app.ensure_llama()
+        self.assertFalse(ok)
+        self.assertEqual(base, "qwen2.5-0.5b-instruct-q4_k_m.gguf")
+        self.assertIn("Install AI engine", err)
+        self.assertIn("pip install llama-cpp-python", err)
+        self.assertNotIn("setup_pc", err)
+
+    def test_find_llama_bin_searches_app_folders(self):
+        app.BASE_DIR = self._tmp.name
+        exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+        os.makedirs(os.path.join(self._tmp.name, "bin"))
+        hit = os.path.join(self._tmp.name, "bin", exe)
+        open(hit, "w").close()
+        self.assertEqual(app._find_llama_bin(), hit)
+        os.remove(hit)
+        os.makedirs(os.path.join(self._tmp.name, "llama"))
+        hit2 = os.path.join(self._tmp.name, "llama", exe)
+        open(hit2, "w").close()
+        self.assertEqual(app._find_llama_bin(), hit2)
+
+    def test_engine_install_worker_success(self):
+        app._pip_install_engine = lambda: (0, "Successfully installed llama-cpp-python")
+        app._llama_cpp_importable = lambda: True
+        app._engine_install_state.update(
+            {"running": True, "ok": None, "error": None, "tail": ""})
+        app._engine_install_worker()
+        st = app._engine_install_state
+        self.assertFalse(st["running"])
+        self.assertTrue(st["ok"])
+        self.assertIsNone(st["error"])
+        self.assertIn("Successfully installed", st["tail"])
+
+    def test_engine_install_worker_pip_failure(self):
+        app._pip_install_engine = lambda: (1, "error: command 'cmake' failed")
+        app._llama_cpp_importable = lambda: False
+        app._engine_install_state.update(
+            {"running": True, "ok": None, "error": None, "tail": ""})
+        app._engine_install_worker()
+        st = app._engine_install_state
+        self.assertFalse(st["running"])
+        self.assertFalse(st["ok"])
+        self.assertIn("pip install failed", st["error"])
+
+    def test_start_engine_install_rejects_concurrent(self):
+        app._engine_install_state.update(
+            {"running": True, "ok": None, "error": None, "tail": ""})
+        result = app._start_engine_install()
+        self.assertIn("error", result)
+        self.assertIn("state", result)
+
+    def test_status_exposes_engine_install(self):
+        st = app.status_view()
+        self.assertIn("engine_install", st)
+        self.assertEqual(set(st["engine_install"]),
+                         {"running", "ok", "error", "tail"})
+        self.assertFalse(st["engine_install"]["running"])
+
+    def test_models_page_has_engine_install_button(self):
+        self.assertIn('id="engineCard"', app.HTML_PAGE)
+        self.assertIn('id="engineInstallBtn"', app.HTML_PAGE)
+        self.assertIn("/api/engine/install", app.HTML_PAGE)
+        self.assertIn("paintEngineCard", app.HTML_PAGE)
+
+
 class HistoryTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

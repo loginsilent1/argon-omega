@@ -12,8 +12,15 @@ if "%~1"=="--ram-mb" (
   %PY% download_models.py --phone
 )
 echo.
-echo llama-server: put llama-server.exe in PATH or in .\bin\  (see README.md).
-echo Until then the chatbot runs in instant mode (greetings / math / facts).
+echo Installing the AI engine (llama-cpp-python, in-process)...
+%PY% -c "import llama_cpp" >nul 2>nul || %PY% -m pip install llama-cpp-python
+if errorlevel 1 (
+  echo note: engine install failed. Retry inside the app ^(Models -^> Install AI engine^),
+  echo or put llama-server.exe in PATH or in .\bin\  ^(see README.md^).
+) else (
+  echo engine ready: the downloaded model will run in-process.
+)
+echo Until an engine is installed the chatbot runs in instant mode ^(greetings / math / facts^).
 echo.
 echo Start with:  start.bat
 pause
