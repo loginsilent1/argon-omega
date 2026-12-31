@@ -151,10 +151,11 @@
         <button type="button" class="mf-item" id="modelsResetBtn"><span class="mf-check"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 0 1 9-9 9.7 9.7 0 0 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.7 9.7 0 0 1-6.7-2.7L3 16"/><path d="M8 16H3v5"/></svg></span><span>Reset Models List</span></button>
       </div>
       <div class="card hidden" id="engineCard">
-        <h3>AI engine missing</h3>
+        <h3>AI engine</h3>
         <p class="muted" id="engineCardText">A model is downloaded, but no llama.cpp engine is installed yet — so the model can't run and chats fall back to instant mode. Install the engine (one tap):</p>
         <button id="engineInstallBtn" type="button">Install AI engine</button>
-        <p class="muted hidden" id="engineInstallStatus"></p>
+        <button id="engineDiagnoseBtn" type="button" class="ghost">Diagnose engine</button>
+        <p class="muted hidden" id="engineInstallStatus" style="white-space:pre-wrap"></p>
       </div>
       <div id="modelsSections"><div class="side-empty">Loading models…</div></div>
       <p class="muted" id="uploadStatus"></p>

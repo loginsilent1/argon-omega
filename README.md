@@ -20,6 +20,8 @@ app — frontend and backend — split into `frontend/` (HTML/CSS/JS) and
 The root app above is unchanged; run the edition with
 `saathi-pal-pocketpal/start.sh` (or `start.bat`).
 
+Engine problems? Open **Models → Diagnose engine** — it runs live probes (bundled binary, in-process import, server log) and shows the exact error. **Restart engine** retries the load.
+
 Ready-built downloads (rebuilt automatically on every push):
 [PocketPal-style edition APK](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal.apk) · [PocketPal-style edition PC zip](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal-pc.zip)
 (same app id + signing key as the original APK, so it installs as an update).

@@ -1250,7 +1250,8 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-HTTPServer(("127.0.0.1", 8081), H).serve_forever()
+_port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8081
+HTTPServer(("127.0.0.1", _port), H).serve_forever()
 '''
 
 
@@ -2379,6 +2380,131 @@ class EditionPackaging46Test(unittest.TestCase):
                           self._read_rel(rel), rel)
             self.assertIn("releases/download/edition-latest/saathi-pal-pocketpal-pc.zip",
                           self._read_rel(rel), rel)
+
+
+
+class EngineRemake47Test(unittest.TestCase):
+    """Engine v2 remake: chunk parsing, chat-template fallback, robust
+    lib discovery, dynamic-port llama-server spawn against a fake
+    binary, diagnostics/reset, and status surfacing of engine errors."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._saved = {
+            "MODELS_DIR": app.MODELS_DIR, "_selected_file": app._selected_file,
+            "_loaded_file": app._loaded_file, "_llama_port": app._llama_port,
+            "LLAMA_URL": app.LLAMA_URL, "LLAMA_HEALTH": app.LLAMA_HEALTH,
+            "_engine_last_error": app._engine_last_error,
+            "_llama_lib_prepped": app._llama_lib_prepped,
+            "_llama_lib_last_try": app._llama_lib_last_try,
+            "_local_llama": app._local_llama,
+            "_find_llama_bin": app._find_llama_bin,
+            "_has_llama_cpp": app._has_llama_cpp,
+            "_find_mmproj": app._find_mmproj,
+        }
+        self._orig_env = os.environ.get("LLAMA_CPP_LIB_PATH")
+        app._local_llama = None
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        app.stop_llama()
+        for key, val in self._saved.items():
+            setattr(app, key, val)
+        if self._orig_env is None:
+            os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+        else:
+            os.environ["LLAMA_CPP_LIB_PATH"] = self._orig_env
+
+    def test_chunk_text_chat_and_completion_shapes(self):
+        self.assertEqual(app._stream_chunk_text(
+            {"choices": [{"delta": {"content": "hi"}}]}), "hi")
+        self.assertEqual(app._stream_chunk_text(
+            {"choices": [{"text": "yo"}]}), "yo")
+        self.assertEqual(app._stream_chunk_text(
+            {"choices": [{"delta": {"text": "zz"}}]}), "zz")
+        self.assertEqual(app._stream_chunk_text({"choices": []}), "")
+        self.assertEqual(app._stream_chunk_text({}), "")
+        self.assertEqual(app._stream_chunk_text(None), "")
+
+    def test_local_create_falls_back_without_chat_template(self):
+        class FakeLLM:
+            def __init__(self):
+                self.completion_prompt = None
+
+            def create_chat_completion(self, **kw):
+                raise ValueError("no chat template found")
+
+            def create_completion(self, prompt=None, **kw):
+                self.completion_prompt = prompt
+                return {"choices": [{"message": {"content": "fallback-ok"}}]}
+
+        llm = FakeLLM()
+        out = app._local_create(
+            llm, [{"role": "user", "content": "hello"}], False, None, 16)
+        self.assertEqual(out["choices"][0]["message"]["content"], "fallback-ok")
+        self.assertIn("hello", llm.completion_prompt)
+
+    def test_prepare_finds_lib_in_package_layout(self):
+        import importlib.util
+        spec = importlib.util.find_spec("llama_cpp")
+        pkg = os.path.join(self._tmp.name, "llama_cpp", "lib")
+        os.makedirs(pkg)
+        open(os.path.join(pkg, "libllama.so"), "wb").close()
+        app._llama_lib_prepped = False
+        app._llama_lib_last_try = 0.0
+        os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+        sys.path.insert(0, self._tmp.name)
+        try:
+            if spec is not None and self._tmp.name not in " ".join(
+                    spec.submodule_search_locations or []):
+                self.skipTest("real llama_cpp installed in this env")
+            self.assertTrue(app._prepare_llama_cpp_lib())
+            self.assertEqual(os.environ.get("LLAMA_CPP_LIB_PATH"), pkg)
+        finally:
+            sys.path.remove(self._tmp.name)
+            sys.modules.pop("llama_cpp", None)
+
+    def test_spawn_fake_llama_server_on_free_port(self):
+        fake = os.path.join(self._tmp.name, "fake_llama_server.py")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("#!" + sys.executable + "\n" + FAKE_LLAMA)
+        os.chmod(fake, 0o755)
+        models = os.path.join(self._tmp.name, "models")
+        os.makedirs(models)
+        with open(os.path.join(models, "fake.gguf"), "wb") as fh:
+            fh.truncate(60_000_000)
+        app.MODELS_DIR = models
+        app._selected_file = "fake.gguf"
+        app._find_llama_bin = lambda: fake
+        app._has_llama_cpp = lambda: False
+        app._find_mmproj = lambda p: None
+        ok, base, err = app.ensure_llama()
+        self.assertTrue(ok, err)
+        self.assertEqual(base, "fake.gguf")
+        self.assertTrue(app._llama_port)
+        self.assertIn("127.0.0.1:" + str(app._llama_port), app.LLAMA_URL)
+        tokens = "".join(app.stream_model("hello world"))
+        self.assertIn("STREAM", tokens)
+        self.assertTrue(app.ask_model("hello world").startswith("FAKE:"))
+        diag = app.engine_diagnose()
+        self.assertEqual(diag["binary"]["path"], fake)
+        self.assertTrue(diag["server"]["running"])
+        self.assertTrue(diag["server"]["healthy"])
+
+    def test_diagnose_shape_status_fields_and_reset(self):
+        diag = app.engine_diagnose()
+        for key in ("inprocess", "binary", "server", "engine", "last_error"):
+            self.assertIn(key, diag)
+        self.assertIn("importable", diag["inprocess"])
+        self.assertIn("stderr_tail", diag["server"])
+        view = app.status_view()
+        for key in ("engine_error", "llama_port", "llama_stderr_tail",
+                    "llama_lib_error", "llama_cpp_import_error"):
+            self.assertIn(key, view)
+        app._engine_last_error = "boom"
+        app._engine_reset()
+        self.assertIsNone(app._engine_last_error)
 
 
 if __name__ == "__main__":

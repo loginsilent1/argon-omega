@@ -133,40 +133,74 @@ function paintEngineCard(s) {
   const card = $('engineCard'); if (!card || !s) return;
   const inst = s.engine_install || {};
   const hasEngine = !!(s.llama_binary || s.llama_cpp_local) || !!s.is_android;  // APK bundles the engine — never prompt to install it
-  const needCard = !hasEngine && !!(((s.installed && s.installed.length) || inst.running || inst.error));
+  const broken = !!s.engine_error;
+  const needCard = broken || inst.running || (!hasEngine && !!(((s.installed && s.installed.length) || inst.error)));
   card.classList.toggle('hidden', !needCard);
+  const btn = $('engineInstallBtn'), st = $('engineInstallStatus');
   if (!needCard) {
     if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
     return;
   }
-  const btn = $('engineInstallBtn'), st = $('engineInstallStatus');
   if (inst.running) {
     btn.disabled = true;
+    btn.dataset.act = 'install';
     btn.textContent = 'Installing AI engine…';
     st.classList.remove('hidden');
     st.textContent = 'Installing llama-cpp-python — the first install downloads and builds the engine, which can take a few minutes. Keep this page open.';
     if (!enginePollTimer) enginePollTimer = setInterval(() => { refreshStatus(); }, 3000);
   } else {
     btn.disabled = false;
-    btn.textContent = 'Install AI engine';
     if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
-    if (inst.ok) {
-      card.classList.add('hidden');
-      toast('AI engine installed — your model can run now');
-    } else if (inst.error) {
-      st.classList.remove('hidden');
-      st.textContent = 'Install failed: ' + inst.error;
+    st.classList.remove('hidden');
+    if (broken) {
+      btn.dataset.act = 'restart';
+      btn.textContent = 'Restart engine';
+      st.textContent = 'Engine problem: ' + s.engine_error + (s.llama_stderr_tail ? ' Server log: ' + s.llama_stderr_tail : '') + ' Tap Diagnose engine for the full report.';
+    } else if (!hasEngine) {
+      btn.dataset.act = 'install';
+      btn.textContent = 'Install AI engine';
+      if (inst.ok) {
+        card.classList.add('hidden');
+        toast('AI engine installed — your model can run now');
+      } else if (inst.error) {
+        st.textContent = 'Install failed: ' + inst.error;
+      } else {
+        st.textContent = 'No AI engine found — install it to run downloaded models.';
+      }
     } else {
-      st.classList.add('hidden');
+      st.textContent = 'Checking engine…';
     }
   }
 }
+
 {
   const b = $('engineInstallBtn');
   if (b) b.onclick = async () => {
-    b.disabled = true; b.textContent = 'Installing AI engine…';
-    try { await (await fetch('/api/engine/install', {method: 'POST'})).json(); } catch (_) {}
+    b.disabled = true; b.textContent = 'Working…';
+    const url = b.dataset.act === 'restart' ? '/api/engine/restart' : '/api/engine/install';
+    try { await (await fetch(url, {method: 'POST'})).json(); } catch (_) {}
     refreshStatus();
+  };
+  const d = $('engineDiagnoseBtn');
+  if (d) d.onclick = async () => {
+    const st = $('engineInstallStatus'); if (!st) return;
+    st.classList.remove('hidden'); st.textContent = 'Diagnosing engine…';
+    try {
+      const r = await (await fetch('/api/engine/diagnose')).json();
+      const lines = [
+        'engine: ' + (r.engine || '?'),
+        r.binary && r.binary.path ? 'binary: ' + r.binary.path + (r.binary.version ? ' — ' + r.binary.version : '') : 'binary: not found',
+        'in-process (llama-cpp-python) importable: ' + r.inprocess.importable,
+        r.inprocess.import_error ? 'import error: ' + r.inprocess.import_error : null,
+        r.inprocess.lib_error ? 'lib error: ' + r.inprocess.lib_error : null,
+        r.inprocess.lib_env ? 'LLAMA_CPP_LIB_PATH: ' + r.inprocess.lib_env : null,
+        r.server && r.server.running ? 'llama-server: running on port ' + r.server.port + ', healthy=' + r.server.healthy : 'llama-server: not running',
+        r.last_error ? 'last error: ' + r.last_error : null,
+        r.server && r.server.stderr_tail && r.server.stderr_tail.length ? 'server log: ' + r.server.stderr_tail.join(' | ') : null,
+        'model resolved: ' + (r.model_resolved || 'none'),
+      ].filter(Boolean);
+      st.textContent = lines.join('\n');
+    } catch (_) { st.textContent = 'diagnose failed — could not reach the local server.'; }
   };
 }
 

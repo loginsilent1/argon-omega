@@ -152,6 +152,9 @@ def _reload_llama() -> None:
 TOKEN = os.environ.get("ARGON_TOKEN", "")
 LLAMA_URL = "http://127.0.0.1:8081/v1/chat/completions"
 LLAMA_HEALTH = "http://127.0.0.1:8081/health"
+_llama_port: int | None = None    # actual port of the spawned llama-server
+_engine_last_error: str | None = None  # last engine failure (surfaced in UI/status)
+_server_err_tail: list[str] = []  # last stderr lines of the spawned llama-server
 BOOT_TIME = time.time()
 
 SYSTEM_PROMPT = (
@@ -1901,59 +1904,157 @@ _download_lock = threading.Lock()
 _engine_install_state = {"running": False, "ok": None, "error": None, "tail": ""}
 _engine_install_lock = threading.Lock()
 _llama_lib_prepped = False
+_llama_lib_error: str | None = None
+_llama_lib_last_try = 0.0
+_llama_lib_last_key = None
+_llama_cpp_import_error_text: str | None = None
 
 
 def _engine_pref() -> str:
     return (os.environ.get("ARGON_ENGINE") or "auto").strip().lower()
 
 
-def _prepare_llama_cpp_lib() -> None:
-    """On Android (Chaquopy), llama_cpp loads libllama.so via ctypes from
-    its package directory; extracted packages live under the app files
-    dir. Point LLAMA_CPP_LIB_PATH at the library so the import finds it.
-    No-op on desktop and once LLAMA_CPP_LIB_PATH is set. Runs before
-    every import check so engine detection on the phone is accurate
-    (the APK always bundles the engine — PocketPal-style)."""
-    global _llama_lib_prepped
-    if _llama_lib_prepped or os.environ.get("LLAMA_CPP_LIB_PATH"):
-        return
-    _llama_lib_prepped = True
-    try:
-        # 1) Beside the llama_cpp package itself (Chaquopy preserves the
-        #    wheel layout when extracting: llama_cpp/lib/libllama.so).
+def _find_libllama_dirs() -> list[str]:
+    """Directories containing a libllama shared library, best first.
+
+    Engine v2: checks the llama_cpp package layout, sys.path roots
+    that look like Chaquopy bundles (or every root on Android), and
+    the app files-dir tree under BOTH spellings ('chaquo' assets and
+    the extracted 'chaquopy' dir). Matches libllama.so, libllama.so.*
+    and hashed libllama-<hash>.so names. Walk budget is shared so a
+    huge system tree cannot starve the real extraction dirs."""
+    found: list[str] = []
+    seen: set[str] = set()
+    state = {"n": 0}
+
+    def _hit_dir(d: str) -> bool:
+        if d in seen or not os.path.isdir(d):
+            return False
         try:
-            import importlib.util
-            spec = importlib.util.find_spec("llama_cpp")
-            if spec is not None and spec.submodule_search_locations:
-                for loc in spec.submodule_search_locations:
-                    libdir = os.path.join(loc, "lib")
-                    if os.path.isfile(os.path.join(libdir, "libllama.so")):
-                        os.environ["LLAMA_CPP_LIB_PATH"] = libdir
-                        return
-        except Exception:
-            pass
-        # 2) Deep walk of the Chaquopy runtime tree — extraction layouts
-        #    nest several levels down, so do not prune by depth.
-        base = os.path.join(os.path.dirname(os.path.abspath(HISTORY_DB)), "chaquo")
-        visited = 0
-        for dirpath, _dirnames, filenames in os.walk(base):
-            visited += 1
-            if visited > 20000:
-                break
-            if "libllama.so" in filenames:
-                os.environ["LLAMA_CPP_LIB_PATH"] = dirpath
+            names = os.listdir(d)
+        except OSError:
+            return False
+        for n in names:
+            if n.startswith("libllama") and (n.endswith(".so") or ".so." in n):
+                seen.add(d)
+                found.append(d)
+                return True
+        return False
+
+    def _walk(root: str) -> None:
+        for dirpath, _dirs, filenames in os.walk(root):
+            state["n"] += 1
+            if state["n"] > 20000:
                 return
+            for n in filenames:
+                if n.startswith("libllama") and (n.endswith(".so") or ".so." in n):
+                    if dirpath not in seen:
+                        seen.add(dirpath)
+                        found.append(dirpath)
+                    return
+
+    locs = []
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("llama_cpp")
+        if spec is not None and spec.submodule_search_locations:
+            locs = list(spec.submodule_search_locations)
+    except Exception:
+        locs = []
+    for loc in locs:
+        _hit_dir(os.path.join(loc, "lib"))
+        _hit_dir(loc)
+    if found:
+        return found
+    for loc in locs:
+        _walk(loc)
+        if found:
+            return found
+    on_android = sys.platform.startswith("android")
+    for entry in sys.path:
+        root = os.path.abspath(entry) if entry else os.getcwd()
+        low = root.lower()
+        if not (on_android or "chaquo" in low or "llama" in low):
+            continue
+        if os.path.isdir(root):
+            _walk(root)
+        if found:
+            return found
+    files_root = os.path.dirname(os.path.abspath(HISTORY_DB))
+    for root in (os.path.join(files_root, "chaquopy"),
+                 os.path.join(files_root, "chaquo"),
+                 files_root):
+        if os.path.isdir(root):
+            _walk(root)
+        if found:
+            return found
+    return found
+
+
+def _prepare_llama_cpp_lib() -> bool:
+    """Make the bundled llama.cpp native library loadable, then let
+    llama_cpp import it. Sets LLAMA_CPP_LIB_PATH to the directory
+    holding libllama and pre-loads libggml*/libllama with RTLD_GLOBAL
+    so symbol resolution works even when the loader's relative-path
+    lookup misses in the Chaquopy extraction layout. Unlike v1 this
+    does NOT latch a failed search forever: failures are retried
+    (throttled to once per 10 s) and the reason is kept in
+    _llama_lib_error for the diagnose report."""
+    global _llama_lib_prepped, _llama_lib_error, _llama_lib_last_try, _llama_lib_last_key
+    env = os.environ.get("LLAMA_CPP_LIB_PATH")
+    if env:
+        if os.path.isfile(env) or os.path.isfile(os.path.join(env, "libllama.so")):
+            _llama_lib_prepped = True
+            return True
+    if _llama_lib_prepped:
+        return bool(env)
+    now = time.time()
+    key = (os.path.abspath(HISTORY_DB), tuple(sys.path))
+    if key == _llama_lib_last_key and now - _llama_lib_last_try < 10:
+        return False
+    _llama_lib_last_try = now
+    _llama_lib_last_key = key
+    dirs = _find_libllama_dirs()
+    if not dirs:
+        _llama_lib_error = ("libllama.so not found under the llama_cpp "
+                            "package, Chaquopy sys.path roots, or the "
+                            "app files dir")
+        return False
+    libdir = dirs[0]
+    os.environ["LLAMA_CPP_LIB_PATH"] = libdir
+    _llama_lib_prepped = True
+    _llama_lib_error = None
+    try:
+        import ctypes
+        try:
+            names = sorted(os.listdir(libdir))
+        except OSError:
+            names = []
+        ordered = [n for n in names if n.startswith("libggml")
+                   and (n.endswith(".so") or ".so." in n)]
+        ordered += [n for n in names if n.startswith("libllama")
+                    and (n.endswith(".so") or ".so." in n)]
+        for n in ordered:
+            try:
+                ctypes.CDLL(os.path.join(libdir, n), mode=ctypes.RTLD_GLOBAL)
+            except Exception:
+                pass
     except Exception:
         pass
+    return True
 
 def _llama_cpp_importable() -> bool:
     """Raw import check for the llama-cpp-python bindings, ignoring the
-    ARGON_ENGINE preference (used to verify a fresh engine install)."""
+    ARGON_ENGINE preference (used to verify a fresh engine install).
+    The exact import error is remembered for diagnostics."""
+    global _llama_cpp_import_error_text
     _prepare_llama_cpp_lib()
     try:
         __import__("llama_cpp")
+        _llama_cpp_import_error_text = None
         return True
-    except Exception:
+    except Exception as exc:
+        _llama_cpp_import_error_text = f"{type(exc).__name__}: {exc}"[:300]
         return False
 
 
@@ -2002,12 +2103,17 @@ def _local_llama_instance(base: str, path: str):
         handler = _vision_chat_handler(base, mmproj) if mmproj else None
         if handler is not None:
             kwargs["chat_handler"] = handler
+        # Keep only kwargs this llama-cpp-python version accepts
+        # (chat_handler/use_mmap differ across releases).
         try:
-            llm = Llama(**kwargs)
-        except TypeError:
-            kwargs.pop("chat_handler", None)
-            kwargs.pop("use_mmap", None)
-            llm = Llama(**kwargs)
+            import inspect
+            params = inspect.signature(Llama.__init__).parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD
+                       for p in params.values()):
+                kwargs = {k: v for k, v in kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            pass
+        llm = Llama(**kwargs)
         _local_llama = llm
         _local_llama_key = key
         _loaded_file = base
@@ -2036,7 +2142,9 @@ def _local_create(llm, messages, stream: bool, pal, max_tokens, image_ok: bool =
         kwargs["seed"] = gen["seed"]
     try:
         return llm.create_chat_completion(messages=messages, stream=stream, **kwargs)
-    except TypeError:
+    except Exception:
+        # No chat template / unsupported message shape in this build:
+        # fall back to a plain completion prompt (text chats only).
         if image_ok:
             raise  # never flatten a photo message into a plain-text prompt
         return llm.create_completion(prompt=_local_prompt(messages), stream=stream, **kwargs)
@@ -2248,11 +2356,42 @@ def stop_llama() -> None:
 atexit.register(stop_llama)
 
 
+def _set_engine_error(msg) -> str | None:
+    global _engine_last_error
+    _engine_last_error = (str(msg)[:500] if msg else None)
+    return _engine_last_error
+
+
+def _free_port() -> int:
+    """An ephemeral free TCP port on 127.0.0.1 (llama-server must not
+    fight over the old fixed 8081 with orphans/other apps)."""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _drain_server_stderr(proc) -> None:
+    """Keep the last llama-server stderr lines for diagnostics
+    (v1 sent stderr to DEVNULL, so start failures were invisible)."""
+    try:
+        for line in proc.stderr:
+            _server_err_tail.append(line.rstrip())
+            del _server_err_tail[:-30]
+    except Exception:
+        pass
+
+
+def _server_err_tail_text() -> str:
+    lines = [ln for ln in _server_err_tail if ln.strip()]
+    return " | ".join(lines[-3:])[:300]
+
+
 def ensure_llama() -> tuple[bool, str | None, str | None]:
     """Lazily boot llama-server with the resolved model. Returns
     (ok, model_basename, error_message). Sticky: never swaps models unless
     the user selected a different file."""
-    global _llama_proc, _loaded_file, _loaded_mmproj
+    global _llama_proc, _loaded_file, _loaded_mmproj, _llama_port, LLAMA_URL, LLAMA_HEALTH
     with _llama_lock:
         path = _resolve_model_path()
         if not path:
@@ -2269,8 +2408,10 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
                 _stop_llama_locked()
             try:
                 _local_llama_instance(base, path)
+                _set_engine_error(None)
                 return True, base, None
             except Exception as exc:
+                _set_engine_error(f"in-process engine failed to load the model: {type(exc).__name__}: {exc}")
                 if not _find_llama_bin():
                     if sys.platform.startswith("android"):
                         return False, base, (
@@ -2318,30 +2459,55 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
         ctx = str(SETTINGS["ctx"])
         mmproj_args = ["--mmproj", mmproj] if mmproj else []
         attempts = [
-            [binary, "-m", path, "--host", "127.0.0.1", "--port", "8081",
-             "--ctx-size", ctx, "-np", "1", "--threads", threads,
-             "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--no-warmup"] + mmproj_args + extra,
-            [binary, "-m", path, "--host", "127.0.0.1", "--port", "8081",
-             "--ctx-size", ctx, "-np", "1", "--threads", threads, "--no-warmup"] + mmproj_args + extra,
+            ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"],
+            [],
         ]
-        for cmd in attempts:
+        last_err = ""
+        for extra_args in attempts:
+            _llama_port = _free_port()
+            LLAMA_URL = f"http://127.0.0.1:{_llama_port}/v1/chat/completions"
+            LLAMA_HEALTH = f"http://127.0.0.1:{_llama_port}/health"
+            cmd = [binary, "-m", path, "--host", "127.0.0.1", "--port", str(_llama_port),
+                   "--ctx-size", ctx, "-np", "1", "--threads", threads,
+                   "--no-warmup"] + mmproj_args + extra_args + extra
+            del _server_err_tail[:]
             try:
                 _llama_proc = subprocess.Popen(
-                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                     creationflags=getattr(subprocess, "HIGH_PRIORITY_CLASS", 0) if os.name == "nt" else 0,
                 )
-            except Exception:
+            except Exception as exc:
+                last_err = f"could not start {os.path.basename(binary)}: {exc}"
                 continue
-            for _ in range(120):  # up to ~60 s: slow phone flash can take a while
+            threading.Thread(target=_drain_server_stderr, args=(_llama_proc,),
+                             daemon=True, name="llama-stderr").start()
+            started = time.time()
+            while time.time() - started < 120:  # slow storage / big model
                 if _llama_proc.poll() is not None:
                     break
                 if _llama_healthy():
                     _loaded_file = base
                     _loaded_mmproj = mmproj
+                    _set_engine_error(None)
                     return True, base, None
                 time.sleep(0.5)
+            tail = _server_err_tail_text()
+            if _llama_proc.poll() is None:
+                # Alive but not ready after 120 s: identical retry
+                # args cannot help, report the captured server log.
+                last_err = "llama-server did not become ready within 120 s. " + tail
+                _set_engine_error(f"llama-server failed to start: {last_err}")
+                _stop_llama_locked()
+                break
+            last_err = tail or f"llama-server exited with code {_llama_proc.returncode}"
+            _set_engine_error(f"llama-server failed to start: {last_err}")
             _stop_llama_locked()
-        return False, base, "llama-server failed to start (out of memory?). Try the smaller phone model."
+        return False, base, (
+            "AI engine (llama-server) failed to start, so the model cannot run. "
+            f"Server said: {last_err or 'no output'} "
+            "Try the smaller phone model, or tap Diagnose engine in "
+            "Models for the full report."
+        )
 
 
 def _strip_think(text: str) -> str:
@@ -2501,6 +2667,38 @@ def ask_model(prompt: str, chat_id: int | None = None,
     return _clean_reply(data["choices"][0]["message"]["content"])
 
 
+def _stream_chunk_text(chunk) -> str:
+    """Text delta from a streaming chunk, chat or completion style.
+    Handles dict chunks (choices[].delta.content/text, choices[].text)
+    and object-style chunks; never raises."""
+    try:
+        choices = chunk.get("choices") if isinstance(chunk, dict) else getattr(chunk, "choices", None)
+        if not choices:
+            return ""
+        first = choices[0]
+        if isinstance(first, dict):
+            delta = first.get("delta") or {}
+            if isinstance(delta, dict):
+                for key in ("content", "text"):
+                    if delta.get(key):
+                        return str(delta[key])
+            if first.get("text"):
+                return str(first["text"])
+            msg = first.get("message") or {}
+            if isinstance(msg, dict) and msg.get("content"):
+                return str(msg["content"])
+            return ""
+        delta = getattr(first, "delta", None)
+        for attr in ("content", "text"):
+            val = getattr(delta, attr, None) if delta is not None else None
+            if val:
+                return str(val)
+        val = getattr(first, "text", None)
+        return str(val) if val else ""
+    except Exception:
+        return ""
+
+
 def stream_model(prompt: str, chat_id: int | None = None, pal: dict | None = None,
                  max_tokens=None, image=None):
     """Yield token strings from the active engine's stream."""
@@ -2511,10 +2709,7 @@ def stream_model(prompt: str, chat_id: int | None = None, pal: dict | None = Non
             with _local_gen_lock:
                 out = _local_create(llm, _messages(prompt, chat_id, pal, image), True, pal, max_tokens, image_ok=bool(image))
                 for chunk in out:
-                    try:
-                        delta = chunk["choices"][0].get("delta", {}).get("content")
-                    except Exception:
-                        continue
+                    delta = _stream_chunk_text(chunk)
                     if delta:
                         yield delta
             return
@@ -2907,6 +3102,62 @@ def delete_model_file(file_value) -> bool:
     return True
 
 
+def engine_diagnose() -> dict:
+    """Live engine health report (Models > Diagnose engine): probes
+    the in-process bindings, the bundled llama-server binary, and
+    the running server, with the exact errors — engine v2."""
+    binary = _find_llama_bin()
+    version = None
+    if binary:
+        try:
+            out = subprocess.run([binary, "--version"], capture_output=True,
+                                 text=True, timeout=3)
+            lines = (out.stdout or out.stderr or "").strip().splitlines()
+            version = lines[0].strip()[:120] if lines else None
+        except Exception as exc:
+            version = f"probe failed: {exc}"
+    running = bool(_llama_proc is not None and _llama_proc.poll() is None)
+    return {
+        "ok": _engine_kind() != "instant",
+        "engine": _engine_kind(),
+        "pref": _engine_pref(),
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "is_android": sys.platform.startswith("android"),
+        "inprocess": {
+            "importable": _llama_cpp_importable(),
+            "import_error": _llama_cpp_import_error_text,
+            "lib_env": os.environ.get("LLAMA_CPP_LIB_PATH"),
+            "lib_error": _llama_lib_error,
+        },
+        "binary": {
+            "path": binary,
+            "version": version,
+            "executable": bool(binary and os.access(binary, os.X_OK)),
+        },
+        "server": {
+            "running": running,
+            "port": _llama_port,
+            "healthy": bool(running and _llama_port and _llama_healthy()),
+            "loaded_file": _loaded_file,
+            "stderr_tail": list(_server_err_tail)[-8:],
+        },
+        "last_error": _engine_last_error,
+        "models_dir": MODELS_DIR,
+        "model_resolved": _resolve_model_path(),
+    }
+
+
+def _engine_reset() -> None:
+    """Restart the engine: stop server + in-process model, forget
+    the lib-prep latch and cached errors, retry from scratch."""
+    global _llama_lib_prepped
+    stop_llama()
+    _llama_lib_prepped = False
+    _set_engine_error(None)
+    _llama_version_cache.update({"done": False, "value": None})
+
+
 def status_view() -> dict:
     ram = detect_ram_mb()
     rec = recommend(ram)
@@ -2924,6 +3175,11 @@ def status_view() -> dict:
         "is_android": sys.platform.startswith("android"),
         "engine": _engine_kind(_has_llama_cpp(), bool(_find_llama_bin())),
         "engine_install": dict(_engine_install_state),
+        "engine_error": _engine_last_error,
+        "llama_port": _llama_port,
+        "llama_stderr_tail": _server_err_tail_text() or None,
+        "llama_lib_error": _llama_lib_error,
+        "llama_cpp_import_error": _llama_cpp_import_error_text,
         "llama_version": _llama_version(),
         "installed": [m["file"] for m in _models_view() if m["installed"]],
         "ram_mb_detected": round(ram, 0) if ram else None,
@@ -3642,10 +3898,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button type="button" class="mf-item" id="modelsResetBtn"><span class="mf-check"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 0 1 9-9 9.7 9.7 0 0 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.7 9.7 0 0 1-6.7-2.7L3 16"/><path d="M8 16H3v5"/></svg></span><span>Reset Models List</span></button>
       </div>
       <div class="card hidden" id="engineCard">
-        <h3>AI engine missing</h3>
+        <h3>AI engine</h3>
         <p class="muted" id="engineCardText">A model is downloaded, but no llama.cpp engine is installed yet — so the model can't run and chats fall back to instant mode. Install the engine (one tap):</p>
         <button id="engineInstallBtn" type="button">Install AI engine</button>
-        <p class="muted hidden" id="engineInstallStatus"></p>
+        <button id="engineDiagnoseBtn" type="button" class="ghost">Diagnose engine</button>
+        <p class="muted hidden" id="engineInstallStatus" style="white-space:pre-wrap"></p>
       </div>
       <div id="modelsSections"><div class="side-empty">Loading models…</div></div>
       <p class="muted" id="uploadStatus"></p>
@@ -4212,40 +4469,74 @@ function paintEngineCard(s) {
   const card = $('engineCard'); if (!card || !s) return;
   const inst = s.engine_install || {};
   const hasEngine = !!(s.llama_binary || s.llama_cpp_local) || !!s.is_android;  // APK bundles the engine — never prompt to install it
-  const needCard = !hasEngine && !!(((s.installed && s.installed.length) || inst.running || inst.error));
+  const broken = !!s.engine_error;
+  const needCard = broken || inst.running || (!hasEngine && !!(((s.installed && s.installed.length) || inst.error)));
   card.classList.toggle('hidden', !needCard);
+  const btn = $('engineInstallBtn'), st = $('engineInstallStatus');
   if (!needCard) {
     if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
     return;
   }
-  const btn = $('engineInstallBtn'), st = $('engineInstallStatus');
   if (inst.running) {
     btn.disabled = true;
+    btn.dataset.act = 'install';
     btn.textContent = 'Installing AI engine…';
     st.classList.remove('hidden');
     st.textContent = 'Installing llama-cpp-python — the first install downloads and builds the engine, which can take a few minutes. Keep this page open.';
     if (!enginePollTimer) enginePollTimer = setInterval(() => { refreshStatus(); }, 3000);
   } else {
     btn.disabled = false;
-    btn.textContent = 'Install AI engine';
     if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
-    if (inst.ok) {
-      card.classList.add('hidden');
-      toast('AI engine installed — your model can run now');
-    } else if (inst.error) {
-      st.classList.remove('hidden');
-      st.textContent = 'Install failed: ' + inst.error;
+    st.classList.remove('hidden');
+    if (broken) {
+      btn.dataset.act = 'restart';
+      btn.textContent = 'Restart engine';
+      st.textContent = 'Engine problem: ' + s.engine_error + (s.llama_stderr_tail ? ' Server log: ' + s.llama_stderr_tail : '') + ' Tap Diagnose engine for the full report.';
+    } else if (!hasEngine) {
+      btn.dataset.act = 'install';
+      btn.textContent = 'Install AI engine';
+      if (inst.ok) {
+        card.classList.add('hidden');
+        toast('AI engine installed — your model can run now');
+      } else if (inst.error) {
+        st.textContent = 'Install failed: ' + inst.error;
+      } else {
+        st.textContent = 'No AI engine found — install it to run downloaded models.';
+      }
     } else {
-      st.classList.add('hidden');
+      st.textContent = 'Checking engine…';
     }
   }
 }
+
 {
   const b = $('engineInstallBtn');
   if (b) b.onclick = async () => {
-    b.disabled = true; b.textContent = 'Installing AI engine…';
-    try { await (await fetch('/api/engine/install', {method: 'POST'})).json(); } catch (_) {}
+    b.disabled = true; b.textContent = 'Working…';
+    const url = b.dataset.act === 'restart' ? '/api/engine/restart' : '/api/engine/install';
+    try { await (await fetch(url, {method: 'POST'})).json(); } catch (_) {}
     refreshStatus();
+  };
+  const d = $('engineDiagnoseBtn');
+  if (d) d.onclick = async () => {
+    const st = $('engineInstallStatus'); if (!st) return;
+    st.classList.remove('hidden'); st.textContent = 'Diagnosing engine…';
+    try {
+      const r = await (await fetch('/api/engine/diagnose')).json();
+      const lines = [
+        'engine: ' + (r.engine || '?'),
+        r.binary && r.binary.path ? 'binary: ' + r.binary.path + (r.binary.version ? ' — ' + r.binary.version : '') : 'binary: not found',
+        'in-process (llama-cpp-python) importable: ' + r.inprocess.importable,
+        r.inprocess.import_error ? 'import error: ' + r.inprocess.import_error : null,
+        r.inprocess.lib_error ? 'lib error: ' + r.inprocess.lib_error : null,
+        r.inprocess.lib_env ? 'LLAMA_CPP_LIB_PATH: ' + r.inprocess.lib_env : null,
+        r.server && r.server.running ? 'llama-server: running on port ' + r.server.port + ', healthy=' + r.server.healthy : 'llama-server: not running',
+        r.last_error ? 'last error: ' + r.last_error : null,
+        r.server && r.server.stderr_tail && r.server.stderr_tail.length ? 'server log: ' + r.server.stderr_tail.join(' | ') : null,
+        'model resolved: ' + (r.model_resolved || 'none'),
+      ].filter(Boolean);
+      st.textContent = lines.join('\n');
+    } catch (_) { st.textContent = 'diagnose failed — could not reach the local server.'; }
   };
 }
 
@@ -6975,6 +7266,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/status":
             self._json(status_view())
+        elif path == "/api/engine/diagnose":
+            self._json(engine_diagnose())
         elif path == "/v1/models":
             if self._v1_gate():
                 mid = _loaded_file or _selected_file or "saathi"
@@ -7273,6 +7566,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/engine/install":
             result = _start_engine_install()
             self._json(result, 400 if "error" in result else 200)
+        elif path == "/api/engine/restart":
+            _engine_reset()
+            self._json({"restarted": True, "status": status_view()})
         elif path == "/api/settings":
             self._handle_settings(data)
         elif path == "/api/model/offload":
