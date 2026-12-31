@@ -1,3 +1,5 @@
-# ARGON-OMEGA runtime dependencies
-# Everything else (llama.cpp, GGUF models, Flux ROM) is downloaded on demand.
-Pillow>=10.0.0
+# Argon Lite Chatbot has NO third-party dependencies.
+# Everything (HTTP server, UI, math, downloads) uses the Python standard library,
+# so it runs on a 1 GB RAM phone with a bare Termux Python install.
+# Model weights (GGUF) and the llama-server binary are fetched separately by
+# download_models.py / the setup scripts — they are not pip packages.

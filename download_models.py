@@ -1,276 +1,164 @@
 #!/usr/bin/env python3
-"""AR GON-OMEGA cross-platform model downloader.
+"""Download a phone-sized GGUF model for the lite chatbot (stdlib only).
 
-Portable replacement for download_models.ps1 (no PowerShell required).
-Downloads the GGUF "brains" the app expects into models/, with resumable
-transfers, progress reporting and size verification.
+Examples:
+    python3 download_models.py                 # the 1 GB-RAM phone model (0.5B)
+    python3 download_models.py --phone         # same, explicit
+    python3 download_models.py --ram-mb 2048   # best model for 2 GB RAM
+    python3 download_models.py --model phone-plus
+    python3 download_models.py --model qwen2.5-3b-instruct-q4_k_m.gguf
+    python3 download_models.py --list
+    python3 download_models.py --mirror https://hf-mirror.com   # if HF is blocked
 
-Examples
---------
-    python download_models.py                # everything (~33 GB)
-    python download_models.py --recommended  # Gemma-3 1B + Qwen2.5-Coder 7B (~5.5 GB)
-    python download_models.py --only gemma-3-1b-it-Q4_K_M.gguf
-    python download_models.py --list
-    python download_models.py --hf-mirror https://hf-mirror.com   # alternate mirror
-
-Filenames match engine.py's ELITE_BRAINS keys, so the UI detects them.
+Downloads are resumable (HTTP Range into ``<file>.part``) and atomically
+renamed on completion, so a dropped connection or a closed phone browser
+never leaves a half-written ``.gguf`` in place.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from models_catalog import MODELS, detect_ram_mb, fits_ram, get_model, recommend  # noqa: E402
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODELS_DIR = os.path.join(BASE_DIR, "models")
-
-# Keep these names in sync with ELITE_BRAINS in engine.py.
-MODELS = [
-    {
-        "name": "gemma-3-1b-it-Q4_K_M.gguf",
-        "url": "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf",
-        "size_gb": 0.79,
-        "label": "Fast general chat (default brain)",
-        "recommended": True,
-    },
-    {
-        "name": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
-        "url": "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
-        "size_gb": 4.68,
-        "label": "Master coder",
-        "recommended": True,
-    },
-    {
-        "name": "gemma-3-4b-it-Q4_K_M.gguf",
-        "url": "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf",
-        "size_gb": 2.49,
-        "label": "Balanced general chat",
-        "recommended": False,
-    },
-    {
-        "name": "Phi-4-mini-instruct-Q4_K_M.gguf",
-        "url": "https://huggingface.co/bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/main/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
-        "size_gb": 2.49,
-        "label": "Fast reasoning / math",
-        "recommended": False,
-    },
-    {
-        "name": "phi-4-Q4_K_M.gguf",
-        "url": "https://huggingface.co/bartowski/phi-4-GGUF/resolve/main/phi-4-Q4_K_M.gguf",
-        "size_gb": 9.05,
-        "label": "Deep reasoning (14B)",
-        "recommended": False,
-    },
-    {
-        "name": "qwen2.5-coder-32b-instruct-IQ3_XS.gguf",
-        "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-32B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-32B-Instruct-IQ3_XS.gguf",
-        "size_gb": 13.2,
-        "label": "Architect coder (32B, needs lots of RAM)",
-        "recommended": False,
-    },
-]
-
-CHUNK = 1024 * 256
-MIN_VALID_MB = 100  # engine.py only accepts GGUFs larger than 100 MB
+DEFAULT_DIR = os.environ.get("ARGON_MODELS_DIR") or os.path.join(BASE_DIR, "models")
 
 
-def human(num_bytes: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if abs(num_bytes) < 1024.0 or unit == "GB":
-            return f"{num_bytes:.1f} {unit}" if unit != "B" else f"{int(num_bytes)} B"
-        num_bytes /= 1024.0
-    return f"{num_bytes:.1f} GB"
+def _open(url: str, offset: int, extra_headers: dict | None = None):
+    headers = {"User-Agent": "argon-lite-chatbot/1.0"}
+    if extra_headers:
+        headers.update(extra_headers)
+    if offset > 0:
+        headers["Range"] = f"bytes={offset}-"
+    req = urllib.request.Request(url, headers=headers)
+    return urllib.request.urlopen(req, timeout=60)
 
 
-def rewrite_host(url: str, mirror: str | None) -> str:
-    """Point a Hugging Face URL at a mirror host (e.g. https://hf-mirror.com)."""
-    if not mirror:
-        return url
-    parsed = urllib.parse.urlsplit(url)
-    mirror = mirror.rstrip("/")
-    if "://" not in mirror:
-        mirror = "https://" + mirror
-    m = urllib.parse.urlsplit(mirror)
-    return urllib.parse.urlunsplit((m.scheme, m.netloc, parsed.path, parsed.query, ""))
+def download_file(url: str, dest: str, progress=None, chunk: int = 256 * 1024,
+                  headers: dict | None = None) -> str:
+    """Resumable download of ``url`` to ``dest`` via ``dest + '.part'``.
 
+    ``progress(done_bytes, total_bytes)`` is called periodically when given.
+    Returns the final path. Raises on HTTP/network errors (the .part file is
+    kept so the next run resumes instead of starting over).
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    part = dest + ".part"
+    offset = os.path.getsize(part) if os.path.exists(part) else 0
+    started = time.time()
 
-def remote_size(url: str, timeout: float = 20.0) -> int | None:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "argon-omega-downloader"})
+    resp = _open(url, offset, headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            length = resp.headers.get("Content-Length")
-            return int(length) if length else None
-    except Exception:
-        return None
+        status = getattr(resp, "status", 200)
+        if offset and status != 206:      # server ignored Range: start over
+            offset = 0
+        total_header = resp.headers.get("Content-Length")
+        total = (int(total_header) + offset) if total_header else 0
+        mode = "ab" if offset else "wb"
+        done = offset
+        with open(part, mode) as fh:
+            while True:
+                buf = resp.read(chunk)
+                if not buf:
+                    break
+                fh.write(buf)
+                done += len(buf)
+                if progress:
+                    progress(done, total)
+    finally:
+        resp.close()
+
+    size = os.path.getsize(part)
+    if size <= 0:
+        raise IOError(f"download produced an empty file: {url}")
+    if total and size != total:
+        raise IOError(f"download incomplete: got {size} of {total} bytes (rerun to resume)")
+    os.replace(part, dest)
+    return dest
 
 
-def download_one(model: dict, dest_dir: str, min_mb: float, retries: int, mirror: str | None) -> bool:
-    name = model["name"]
-    url = rewrite_host(model["url"], mirror)
-    os.makedirs(dest_dir, exist_ok=True)
-    target = os.path.join(dest_dir, name)
-    part = target + ".part"
-    min_bytes = int(min_mb * 1024 * 1024)
-
-    if os.path.exists(target) and os.path.getsize(target) > min_bytes:
-        print(f"  [skip] {name} already installed ({human(os.path.getsize(target))})")
-        return True
-
-    expected = remote_size(url)
-    if expected:
-        print(f"  [find] {name} — {human(expected)} expected")
-    else:
-        print(f"  [find] {name} — size unknown (server did not report Content-Length)")
-
-    for attempt in range(1, retries + 1):
-        have = os.path.getsize(part) if os.path.exists(part) else 0
-        headers = {"User-Agent": "argon-omega-downloader"}
-        if have:
-            headers["Range"] = f"bytes={have}-"
-            print(f"  [cont] resuming at {human(have)} (attempt {attempt}/{retries})")
-        elif attempt > 1:
-            print(f"  [retry] attempt {attempt}/{retries}")
-
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                status = getattr(resp, "status", 200)
-                if have and status == 200:
-                    # Server ignored Range: start over rather than corrupt the file.
-                    print("  [warn] server ignored Range header — restarting from zero")
-                    have = 0
-                    mode = "wb"
-                else:
-                    mode = "ab" if have else "wb"
-                total = have + int(resp.headers.get("Content-Length") or 0)
-                mode_flag = "wb" if status == 200 else mode
-                with open(part, mode_flag) as fh:
-                    written = have
-                    started = time.time()
-                    last_print = 0.0
-                    while True:
-                        chunk = resp.read(CHUNK)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        written += len(chunk)
-                        now = time.time()
-                        if now - last_print > 0.2:
-                            last_print = now
-                            speed = (written - have) / max(now - started, 1e-6)
-                            if total:
-                                pct = 100.0 * written / total
-                                print(
-                                    f"\r  [get ] {name} {pct:5.1f}%  {human(written)} / {human(total)}  {human(speed)}/s   ",
-                                    end="",
-                                    flush=True,
-                                )
-                            else:
-                                print(
-                                    f"\r  [get ] {name} {human(written)}  {human(speed)}/s   ",
-                                    end="",
-                                    flush=True,
-                                )
-                    print()
-
-            final = os.path.getsize(part)
-            if expected and final != expected:
-                raise IOError(f"incomplete transfer: {human(final)} of {human(expected)}")
-            if final <= min_bytes:
-                raise IOError(
-                    f"downloaded file is {human(final)}, below the {min_mb:.0f} MB minimum "
-                    "(did the server return an error page?)"
-                )
-            os.replace(part, target)
-            print(f"  [ ok ] saved {target} ({human(final)})")
-            return True
-        except Exception as exc:
-            print(f"  [fail] {name}: {exc}")
-            if attempt == retries:
-                break
-            time.sleep(min(2 * attempt, 10))
-    return False
+def download_model(entry: dict, dest_dir: str = DEFAULT_DIR, progress=None, mirror: str | None = None,
+                   headers: dict | None = None) -> str:
+    url = entry["url"]
+    if mirror:
+        url = url.replace("https://huggingface.co", mirror.rstrip("/"), 1)
+    dest = os.path.join(dest_dir, entry["file"])
+    if os.path.isfile(dest) and os.path.getsize(dest) > 50_000_000:
+        if progress:
+            size = os.path.getsize(dest)
+            progress(size, size)
+        return dest
+    return download_file(url, dest, progress=progress, headers=headers)
 
 
-def load_manifest(path: str) -> list[dict]:
-    with open(path, "r", encoding="utf-8") as fh:
-        payload = json.load(fh)
-    models = payload.get("models", payload) if isinstance(payload, dict) else payload
-    for entry in models:
-        entry.setdefault("label", "")
-        entry.setdefault("size_gb", 0.0)
-        entry.setdefault("recommended", False)
-    return models
+def _resolve_entry(args) -> dict:
+    if args.model:
+        entry = get_model(args.model)
+        if entry is None:
+            raise SystemExit(f"unknown model: {args.model!r} (try --list)")
+        return entry
+    if args.ram_mb:
+        return recommend(args.ram_mb)
+    return MODELS[0]  # default: the 1 GB-RAM phone model
 
 
-def select(models: list[dict], only: str | None, recommended: bool) -> list[dict]:
-    if only:
-        wanted = [n.strip().casefold() for n in only.split(",") if n.strip()]
-        chosen = [m for m in models if m["name"].casefold() in wanted]
-        missing = sorted(set(wanted) - {m["name"].casefold() for m in chosen})
-        if missing:
-            print(f"error: unknown model(s): {', '.join(missing)}", file=sys.stderr)
-            print("run with --list to see valid names", file=sys.stderr)
-            raise SystemExit(2)
-        return chosen
-    if recommended:
-        return [m for m in models if m.get("recommended")]
-    return models
-
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Download ARGON-OMEGA GGUF brains (cross-platform).")
-    ap.add_argument("--list", action="store_true", help="list available models and exit")
-    ap.add_argument("--only", metavar="NAMES", help="comma-separated model filenames")
-    ap.add_argument("--recommended", action="store_true", help="only the recommended starter set")
-    ap.add_argument("--dest", default=MODELS_DIR, help=f"target directory (default: {MODELS_DIR})")
-    ap.add_argument("--min-mb", type=float, default=MIN_VALID_MB, help="minimum valid size in MB")
-    ap.add_argument("--retries", type=int, default=4, help="attempts per model (default: 4)")
-    ap.add_argument("--hf-mirror", metavar="URL", help="mirror host for huggingface.co URLs")
-    ap.add_argument("--manifest", metavar="FILE", help="JSON manifest instead of the built-in list")
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Download a lite-chatbot GGUF model")
+    ap.add_argument("--model", help="catalog id (phone, phone-plus, gemma-1b, pc) or .gguf filename")
+    ap.add_argument("--phone", action="store_true", help="(default) the 0.5B model for 1 GB RAM phones")
+    ap.add_argument("--ram-mb", type=float, default=None, help="pick the best model for this much device RAM")
+    ap.add_argument("--dir", default=DEFAULT_DIR, help="models directory (default: ./models)")
+    ap.add_argument("--mirror", default=None, help="HF mirror base, e.g. https://hf-mirror.com")
+    ap.add_argument("--list", action="store_true", help="list catalog and exit")
     args = ap.parse_args(argv)
 
-    models = load_manifest(args.manifest) if args.manifest else MODELS
-
+    detected = detect_ram_mb()
     if args.list:
-        print(f"{'model':46} {'size':>8}  label")
-        print("-" * 92)
-        for m in models:
-            star = "*" if m.get("recommended") else " "
-            size = f"{m['size_gb']:.2f} GB" if m.get("size_gb") else "?"
-            print(f"{star} {m['name']:44} {size:>8}  {m.get('label', '')}")
-        print("\n* = included in --recommended")
+        print(f"detected RAM: {int(detected)} MB" if detected else "detected RAM: unknown")
+        for m in MODELS:
+            installed = os.path.isfile(os.path.join(args.dir, m["file"]))
+            print(f"  {m['id']:<11} {m['tag']:<26} ~{m['size_mb']} MB  "
+                  f"{'installed' if installed else 'not downloaded'}  {m['file']}")
         return 0
 
-    chosen = select(models, args.only, args.recommended)
-    total = sum(float(m.get("size_gb") or 0) for m in chosen)
-    os.makedirs(args.dest, exist_ok=True)
+    entry = _resolve_entry(args)
+    dest = os.path.join(args.dir, entry["file"])
+    if os.path.isfile(dest) and os.path.getsize(dest) > 50_000_000:
+        print(f"already downloaded: {dest} ({os.path.getsize(dest)/1e6:.0f} MB)")
+        return 0
 
-    print(f"ARGON-OMEGA model downloader → {args.dest}")
-    print(f"{len(chosen)} model(s), ~{total:.2f} GB total")
-    if args.hf_mirror:
-        print(f"using mirror: {args.hf_mirror}")
+    if detected and not fits_ram(entry, detected):
+        print(f"warning: {entry['name']} wants ~{entry['min_ram_mb']} MB device RAM; "
+              f"this device reports {int(detected)} MB. The 0.5B phone model is safer.")
 
-    ok = 0
-    failed: list[str] = []
-    for model in chosen:
-        if download_one(model, args.dest, args.min_mb, args.retries, args.hf_mirror):
-            ok += 1
-        else:
-            failed.append(model["name"])
+    print(f"downloading {entry['name']} (~{entry['size_mb']} MB) -> {dest}")
+    last = [0.0]
 
-    print(f"\ndone: {ok}/{len(chosen)} downloaded")
-    if failed:
-        print("failed: " + ", ".join(failed))
-        print("partial transfers are kept as *.part and will resume on the next run")
+    def _progress(done, total):
+        now = time.time()
+        if now - last[0] < 0.5 and done != total:
+            return
+        last[0] = now
+        pct = f"{done * 100 / total:5.1f}%" if total else "     "
+        print(f"\r  {pct}  {done/1e6:7.1f} / {(total or done)/1e6:7.1f} MB", end="", flush=True)
+
+    try:
+        path = download_model(entry, args.dir, progress=_progress, mirror=args.mirror)
+    except Exception as exc:
+        print(f"\ndownload failed: {exc}")
+        print("check your internet connection and rerun — the download resumes from "
+              "the .part file. If huggingface.co is blocked on your network, try:")
+        print("  python3 download_models.py --mirror https://hf-mirror.com")
         return 1
-    print("start the app with: python app.py  → http://127.0.0.1:8080/")
+    print(f"\ndone: {path} ({os.path.getsize(path)/1e6:.0f} MB)")
+    print("run the chatbot with:  python3 app.py")
     return 0
 
 

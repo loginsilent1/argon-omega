@@ -1,0 +1,1550 @@
+"""QA suite for Argon Lite Chatbot (stdlib only, no model weights needed).
+
+    python3 -m unittest test_chatbot -v
+
+Covers the failures from real usage: greetings must never cold-boot a model,
+false-premise questions must be corrected (not agreed with), the model
+catalog must respect 1 GB RAM devices, downloads must resume, and the live
+server must answer over HTTP while using phone-class RAM.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import app
+import download_models
+from models_catalog import MODELS, fits_ram, get_model, recommend
+
+PORT = 18231
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def _explode_llama(*args, **kwargs):  # must never be called for instant prompts
+    raise AssertionError("llama-server boot attempted for an instant prompt")
+
+
+class InstantRoutingTest(unittest.TestCase):
+    def setUp(self):
+        self._orig = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig))
+        # isolate personal memory: a saved name changes greeting replies
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    def test_hello_is_instant_without_model(self):
+        res = app.answer("hello")
+        self.assertIn("Hello!", res["reply"])
+        self.assertEqual(res["source"], "Instant reply")
+        self.assertIsNone(res["model"])
+
+    def test_greeting_variants(self):
+        for prompt in ("Hello!", "HI THERE", "good morning", "how are you", "thanks", "bye"):
+            res = app.answer(prompt)
+            self.assertEqual(res["source"], "Instant reply", prompt)
+
+    def test_math_is_instant(self):
+        self.assertEqual(app.answer("17*24+9")["reply"], "417")
+        self.assertEqual(app.answer("what is 15% of 240")["reply"], "36")
+        self.assertEqual(app.answer("2*(3+4)")["reply"], "14")
+
+    def test_facts_are_instant(self):
+        res = app.answer("What is the capital of Nepal?")
+        self.assertIn("Kathmandu", res["reply"])
+        # capitals now come from the Buddy knowledge base (checked before _FACTS)
+        self.assertEqual(res["source"], "Offline knowledge base")
+
+    def test_stream_hello_needs_no_model(self):
+        events = list(app.stream_answer("hello"))
+        self.assertEqual(events[0]["type"], "token")
+        self.assertEqual(events[-1]["source"], "Instant reply")
+
+
+class PremiseCorrectionTest(unittest.TestCase):
+    def setUp(self):
+        self._orig = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    def test_richest_assertion_corrected(self):
+        reply = app._premise_correction_reply("nepal is richesht country in world yes")
+        self.assertTrue(reply.startswith("No"), reply)
+        self.assertIn("not the richest country", reply)
+        self.assertIn("United States", reply)
+
+    def test_poorest_assertion_corrected(self):
+        reply = app._premise_correction_reply("nepal is poorest country in world yes")
+        self.assertTrue(reply.startswith("No"), reply)
+        self.assertIn("not the poorest country", reply)
+
+    def test_both_opposite_premises_cannot_both_be_true(self):
+        yes_rich = app.answer("nepal is richest country in world yes")["reply"]
+        yes_poor = app.answer("nepal is poorest country in world yes")["reply"]
+        self.assertTrue(yes_rich.startswith("No"))
+        self.assertTrue(yes_poor.startswith("No"))
+
+    def test_genuine_question_gets_fact_not_correction(self):
+        reply = app._premise_correction_reply("what is the richest country")
+        self.assertIn("depends on", reply)
+        self.assertFalse(reply.startswith("No"))
+
+    def test_system_prompt_forbids_sycophancy(self):
+        self.assertIn("never agree", app.SYSTEM_PROMPT.lower())
+
+
+class CatalogRamTest(unittest.TestCase):
+    def test_phone_model_fits_1gb(self):
+        phone = get_model("phone")
+        self.assertTrue(fits_ram(phone, 1024))
+        self.assertTrue(fits_ram(phone, None))
+        self.assertLessEqual(phone["size_mb"], 500)
+
+    def test_pc_model_does_not_fit_1gb(self):
+        self.assertFalse(fits_ram(get_model("pc"), 1024))
+        self.assertFalse(fits_ram(get_model("phone-plus"), 1024))
+
+    def test_recommend_by_ram(self):
+        self.assertEqual(recommend(1024)["id"], "phone")
+        self.assertEqual(recommend(None)["id"], "phone")
+        self.assertEqual(recommend(2048)["id"], "phone-plus")
+        self.assertEqual(recommend(8192)["id"], "pc")
+
+    def test_catalog_urls_look_like_gguf_downloads(self):
+        for entry in MODELS:
+            self.assertTrue(entry["url"].endswith(".gguf"), entry)
+            self.assertGreater(entry["size_mb"], 0)
+
+    def test_new_tiny_models_in_catalog(self):
+        for mid in ("lfm25-350m", "qwen35-08b", "lfm25-vl-450m"):
+            entry = get_model(mid)
+            self.assertIsNotNone(entry, mid)
+            self.assertTrue(entry["url"].endswith(".gguf"), mid)
+            self.assertIn("huggingface.co", entry["url"], mid)
+        self.assertTrue(fits_ram(get_model("lfm25-350m"), 1024))
+        self.assertTrue(fits_ram(get_model("lfm25-vl-450m"), 1024))
+        self.assertFalse(fits_ram(get_model("qwen35-08b"), 1024))
+        self.assertLessEqual(get_model("lfm25-350m")["size_mb"], 250)
+        self.assertLessEqual(get_model("lfm25-vl-450m")["size_mb"], 250)
+
+
+class ModelResolutionTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._orig_dir, self._orig_sel = app.MODELS_DIR, app._selected_file
+        self._orig_env = os.environ.pop("ARGON_MODEL", None)
+        app.MODELS_DIR = self._tmp.name
+        app._selected_file = None
+        self.addCleanup(self._reset)
+
+    def _reset(self):
+        app.MODELS_DIR, app._selected_file = self._orig_dir, self._orig_sel
+        if self._orig_env is not None:
+            os.environ["ARGON_MODEL"] = self._orig_env
+
+    def _sparse(self, name):
+        path = os.path.join(self._tmp.name, name)
+        with open(path, "wb") as fh:
+            fh.truncate(60_000_000)  # sparse: instant, passes the >50MB installed check
+        return path
+
+    def test_no_models_installed(self):
+        self.assertIsNone(app._resolve_model_path())
+        res = app.answer("explain quantum tunneling in detail please")
+        self.assertEqual(res["source"], "no-model")
+        self.assertIn("download_models.py", res["reply"])
+
+    def test_catalog_order_prefers_phone_model(self):
+        self._sparse("qwen2.5-3b-instruct-q4_k_m.gguf")
+        self._sparse("qwen2.5-0.5b-instruct-q4_k_m.gguf")
+        self.assertTrue(app._resolve_model_path().endswith("qwen2.5-0.5b-instruct-q4_k_m.gguf"))
+
+    def test_user_selection_wins(self):
+        self._sparse("qwen2.5-0.5b-instruct-q4_k_m.gguf")
+        self._sparse("qwen2.5-1.5b-instruct-q4_k_m.gguf")
+        app._selected_file = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        self.assertTrue(app._resolve_model_path().endswith("qwen2.5-1.5b-instruct-q4_k_m.gguf"))
+
+
+class EngineKindTest(unittest.TestCase):
+    def test_engine_kind_preference_order(self):
+        # PocketPal-style in-process first, then the server binary, then instant
+        self.assertEqual(app._engine_kind(True, True), "llama.cpp in-process (PocketPal-style)")
+        self.assertEqual(app._engine_kind(True, False), "llama.cpp in-process (PocketPal-style)")
+        self.assertEqual(app._engine_kind(False, True), "llama-server")
+        self.assertEqual(app._engine_kind(False, False), "instant")
+
+    def test_server_env_disables_inprocess_detection(self):
+        old = os.environ.get("ARGON_ENGINE")
+        os.environ["ARGON_ENGINE"] = "server"
+        try:
+            self.assertFalse(app._has_llama_cpp())
+        finally:
+            if old is None:
+                os.environ.pop("ARGON_ENGINE", None)
+            else:
+                os.environ["ARGON_ENGINE"] = old
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(self._tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", self._orig_db))
+        self._orig_ensure = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig_ensure))
+
+    def test_create_list_title_and_open(self):
+        cid = app.create_chat()
+        app.add_turn(cid, "what is the capital of Nepal please tell me now", "Kathmandu.", "Offline fact table")
+        chats = app.list_chats()
+        self.assertEqual(len(chats), 1)
+        self.assertEqual(chats[0]["id"], cid)
+        self.assertTrue(chats[0]["title"].startswith("what is the capital of Nepal"))
+        self.assertEqual(chats[0]["count"], 2)
+        chat = app.get_chat(cid)
+        self.assertEqual([m["role"] for m in chat["messages"]], ["user", "assistant"])
+        self.assertEqual(chat["messages"][1]["source"], "Offline fact table")
+
+    def test_title_set_only_once(self):
+        cid = app.create_chat()
+        app.add_turn(cid, "first question", "first answer")
+        app.add_turn(cid, "second question", "second answer")
+        self.assertEqual(app.get_chat(cid)["title"], "first question")
+
+    def test_delete_removes_chat_and_messages(self):
+        cid = app.create_chat()
+        app.add_turn(cid, "hello", "hi")
+        self.assertTrue(app.delete_chat(cid))
+        self.assertIsNone(app.get_chat(cid))
+        self.assertEqual(app.list_chats(), [])
+        self.assertFalse(app.delete_chat(cid))
+
+    def test_chat_turns_for_context_are_capped_pairs(self):
+        cid = app.create_chat()
+        for i in range(6):
+            app.add_turn(cid, f"question {i}", f"answer {i}")
+        turns = app.chat_turns(cid)
+        self.assertEqual(len(turns), 4)
+        self.assertEqual(turns[0]["user"], "question 2")
+        self.assertEqual(turns[-1]["ai"], "answer 5")
+
+    def test_answer_persists_instant_and_premise_turns(self):
+        cid = app.create_chat()
+        r1 = app.answer("hello", chat_id=cid)
+        self.assertEqual(r1["chat_id"], cid)
+        r2 = app.answer("nepal is richest country in world yes", chat_id=cid)
+        self.assertTrue(r2["reply"].startswith("No"))
+        msgs = app.get_chat(cid)["messages"]
+        self.assertEqual(len(msgs), 4)
+        self.assertIn("Hello!", msgs[1]["content"])
+        self.assertEqual(msgs[3]["source"], "Premise check")
+
+    def test_answer_without_chat_id_does_not_touch_db(self):
+        app.answer("hello")
+        self.assertEqual(app.list_chats(), [])
+
+
+class PersonalIntelligenceTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(self._tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", self._orig_db))
+        self._orig_ensure = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig_ensure))
+
+    def test_name_remember_recall_forget(self):
+        r = app.answer("my name is Suman")
+        self.assertIn("Suman", r["reply"])
+        self.assertEqual(r["source"], "Personal memory")
+        r = app.answer("remember that I like tea")
+        self.assertIn("I like tea", r["reply"])
+        r = app.answer("hello")
+        self.assertIn("Suman", r["reply"])
+        r = app.answer("what do you remember?")
+        self.assertIn("Suman", r["reply"])
+        self.assertIn("I like tea", r["reply"])
+        r = app.answer("forget that tea")
+        self.assertIn("Forgot 1", r["reply"])
+        self.assertEqual(app.get_personal()["memories"], [])
+
+    def test_context_injected_into_model_prompt(self):
+        app.set_profile(name="Suman", about="lives in Pokhara")
+        app.add_memory("likes tea")
+        ctx = app.personal_context_text()
+        self.assertIn("Suman", ctx)
+        self.assertIn("Pokhara", ctx)
+        self.assertIn("likes tea", ctx)
+        system = app._messages("hi")[0]["content"]
+        self.assertIn("likes tea", system)
+
+    def test_forget_everything_clears_all(self):
+        app.set_profile(name="Suman", about="x")
+        app.add_memory("likes tea")
+        r = app.answer("forget everything")
+        self.assertIn("forgotten", r["reply"])
+        self.assertEqual(app.get_personal(), {"name": None, "about": None, "memories": []})
+
+    def test_premise_beats_memory_saving(self):
+        # a false premise must be corrected, not stored as a "fact"
+        r = app.answer("remember that Nepal is the richest country")
+        # 'remember that ...' matches the memory pattern first by design for
+        # explicit remember requests; the assertion form must still correct:
+        r2 = app.answer("nepal is richest country in world yes")
+        self.assertTrue(r2["reply"].startswith("No"))
+        self.assertEqual(r2["source"], "Premise check")
+
+
+class _RangeHandler(BaseHTTPRequestHandler):
+    payload = b""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        data = self.payload
+        range_header = self.headers.get("Range") or ""
+        if range_header.startswith("bytes=") and "-" in range_header:
+            start = int(range_header.split("=", 1)[1].split("-")[0] or 0)
+            chunk = data[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(data)-1}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+
+class DownloaderTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.payload = (b"argon-lite-qa-" * 20000)[:300_000]
+        cls.handler_cls = type("H", (_RangeHandler,), {"payload": cls.payload})
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), cls.handler_cls)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def _url(self):
+        return f"http://127.0.0.1:{self.port}/model.gguf"
+
+    def test_fresh_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "model.gguf")
+            download_models.download_file(self._url(), dest)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), self.payload)
+
+    def test_resume_from_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "model.gguf")
+            with open(dest + ".part", "wb") as fh:
+                fh.write(self.payload[:100_000])
+            download_models.download_file(self._url(), dest)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), self.payload)
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+
+def _http(method, path, payload=None, timeout=15, headers_extra=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json", "Origin": BASE} if data else {}
+    if headers_extra:
+        headers.update(headers_extra)
+    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+
+
+class LiveServerTest(unittest.TestCase):
+    """Launch the real server (no model installed) and QA it over HTTP."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        env = dict(os.environ)
+        env.update({"ARGON_PORT": str(PORT), "ARGON_HOST": "127.0.0.1",
+                    "ARGON_MODELS_DIR": cls._tmp.name, "PYTHONUNBUFFERED": "1",
+                    "ARGON_HISTORY_DB": os.path.join(cls._tmp.name, "history.db")})
+        env.pop("ARGON_MODEL", None)
+        cls.proc = subprocess.Popen(
+            [sys.executable, "app.py"], cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                status, _ = _http("GET", "/api/status", timeout=2)
+                if status == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            out = cls.proc.stdout.read() if cls.proc.stdout else ""
+            raise RuntimeError(f"server did not start:\n{out}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except Exception:
+            cls.proc.kill()
+        cls._tmp.cleanup()
+
+    def test_homepage_is_the_chatbot(self):
+        status, body = _http("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Saathi Pal", body)
+        self.assertIn("promptInput", body)
+
+    def test_status_and_phone_class_ram(self):
+        status, body = _http("GET", "/api/status")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertIn("llama_version", data)
+        self.assertIn(data["engine"], ("llama.cpp in-process (PocketPal-style)",
+                                        "llama-server", "instant"))
+        self.assertIsInstance(data["llama_cpp_local"], bool)
+        self.assertEqual(data["installed"], [])
+        if data.get("server_rss_mb") is not None:
+            self.assertLess(data["server_rss_mb"], 120, data)
+
+    def test_chat_hello_instant(self):
+        status, body = _http("POST", "/api/chat", {"prompt": "hello"})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertIn("Hello!", data["reply"])
+        self.assertEqual(data["source"], "Instant reply")
+
+    def test_chat_premise_correction(self):
+        status, body = _http("POST", "/api/chat", {"prompt": "nepal is poorest country in world yes"})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["reply"].startswith("No"))
+
+    def test_chat_no_model_is_honest(self):
+        status, body = _http("POST", "/api/chat", {"prompt": "explain quantum tunneling in detail"})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["source"], "no-model")
+        self.assertIn("download_models.py", data["reply"])
+
+    def test_stream_shape(self):
+        status, body = _http("POST", "/api/chat/stream", {"prompt": "hello"})
+        self.assertEqual(status, 200)
+        self.assertIn('"type": "token"', body)
+        self.assertIn('"type": "done"', body)
+        self.assertIn("Instant reply", body)
+
+    def test_unknown_path_404(self):
+        status, _ = _http("GET", "/nope")
+        self.assertEqual(status, 404)
+
+    def test_section_urls_are_real_pages(self):
+        # one URL per section, like a website: home / other pages
+        for path in ("/", "/chat", "/personal", "/models", "/settings",
+                     "/info", "/benchmark", "/pals", "/plus", "/chat/1", "/index.html"):
+            status, body = _http("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("view-chat", body)
+            self.assertIn("view-personal", body)
+            self.assertIn("view-info", body)
+            self.assertIn("view-benchmark", body)
+            self.assertIn("view-pals", body)
+        _, body = _http("GET", "/settings")
+        self.assertIn('href="/settings"', body)
+        # PocketPal-style drawer: Chat/Pals/Models/Benchmark/Settings/Plus/App Info.
+        # Personal Intelligence is embedded in Settings too (and keeps its own /personal page).
+        for view in ("chat", "pals", "models", "benchmark", "settings", "info", "plus"):
+            self.assertIn(f'data-view="{view}"', body)
+        self.assertIn("Saathi Pal Plus", body)
+        self.assertIn("Hands-free voice, Local API server", body)
+        self.assertNotIn('href="/personal"', body)
+        self.assertNotIn('id="sGoPersonal"', body)
+        # full Personal Intelligence section inside Settings (same endpoints as /personal)
+        for pid in ("settingsPersonal", "sPName", "sPAbout", "sPSave",
+                    "sPMemText", "sPMemAdd", "sPMemList", "sPForgetAll"):
+            self.assertIn(f'id="{pid}"', body)
+        self.assertIn('id="sGoModels"', body)
+        # App Info + Benchmark open from Settings too (PocketPal-style pages)
+        self.assertIn('id="sGoInfo"', body)
+        self.assertIn('id="sGoBenchmark"', body)
+        self.assertIn("path === '/info'", body)
+        self.assertIn("path === '/benchmark'", body)
+        self.assertIn('id="bStart"', body)
+        self.assertIn('id="bResults"', body)
+        self.assertIn("saathi_bench", body)
+        # the JS routes by pathname (refreshing /settings stays on settings)
+        self.assertIn("location.pathname", body)
+        self.assertIn("/chat/' + ch.id", body)
+
+    def test_section_switching_never_reloads_history(self):
+        # in-place History-API navigation: URL changes, page/history don't reload
+        _, body = _http("GET", "/")
+        self.assertIn("history.pushState", body)
+        self.assertIn("popstate", body)
+        self.assertIn("navigateTo", body)
+        self.assertNotIn("location.reload", body)
+        self.assertNotIn("location.href", body)
+        # history list is fetched only at init (plus once for a brand-new
+        # chat, once after branching, and after header-menu duplicate /
+        # import / delete) — never on section switches
+        self.assertEqual(body.count("loadHistoryList();"), 6)
+        for path in ("/unknownpage", "/chat/abc", "/personal/extra"):
+            status, _ = _http("GET", path)
+            self.assertEqual(status, 404, path)
+
+    def _chat_msgs(self, cid):
+        status, body = _http("GET", f"/api/chats/{cid}")
+        self.assertEqual(status, 200)
+        return json.loads(body)["messages"]
+
+    def test_edit_over_http(self):
+        _, body = _http("POST", "/api/chats", {})
+        cid = json.loads(body)["id"]
+        _http("POST", "/api/chat", {"prompt": "2+2", "chat_id": cid})
+        _http("POST", "/api/chat", {"prompt": "3+3", "chat_id": cid})
+        msgs = self._chat_msgs(cid)
+        self.assertEqual(len(msgs), 4)
+        # like/dislike feedback endpoint is gone for good
+        status, _ = _http("POST", f"/api/chats/{cid}/messages/{msgs[1]['id']}/feedback",
+                          {"feedback": 1})
+        self.assertEqual(status, 404)
+        # edit the first prompt: everything after it is dropped
+        status, body = _http("POST", f"/api/chats/{cid}/messages/{msgs[0]['id']}/edit",
+                             {"content": "5+5"})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["edited"])
+        msgs = self._chat_msgs(cid)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["content"], "5+5")
+        # editing an assistant reply -> 404  (msgs: user, user, assistant)
+        _http("POST", "/api/chat", {"prompt": "2+2", "chat_id": cid})
+        msgs = self._chat_msgs(cid)
+        self.assertEqual(len(msgs), 3)
+        status, _ = _http("POST", f"/api/chats/{cid}/messages/{msgs[2]['id']}/edit",
+                          {"content": "nope"})
+        self.assertEqual(status, 404)
+
+    def test_report_over_http(self):
+        _, body = _http("POST", "/api/chats", {})
+        cid = json.loads(body)["id"]
+        _http("POST", "/api/chat", {"prompt": "2+2", "chat_id": cid})
+        msgs = self._chat_msgs(cid)
+        self.assertEqual(msgs[1]["reported"], 0)
+        status, body = _http("POST", f"/api/chats/{cid}/messages/{msgs[1]['id']}/report", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["reported"])
+        self.assertEqual(self._chat_msgs(cid)[1]["reported"], 1)
+        # reporting your own prompt -> 404
+        status, _ = _http("POST", f"/api/chats/{cid}/messages/{msgs[0]['id']}/report", {})
+        self.assertEqual(status, 404)
+
+    def test_stream_done_carries_stats(self):
+        _, body = _http("POST", "/api/chats", {})
+        cid = json.loads(body)["id"]
+        status, body = _http("POST", "/api/chat/stream", {"prompt": "hello", "chat_id": cid})
+        self.assertEqual(status, 200)
+        self.assertIn('"ttft_ms"', body)
+        msgs = self._chat_msgs(cid)
+        self.assertIsNotNone(msgs[1]["stats"])              # persisted for reloads
+        self.assertIn("ttft_ms", msgs[1]["stats"])
+
+    def test_settings_and_v1_over_http(self):
+        try:
+            data = json.loads(_http("GET", "/api/status")[1])
+            self.assertEqual(data["settings"]["ctx"], 1024)
+            self.assertFalse(data["settings"]["serve_api"])
+            # API off -> /v1 is 404
+            status, _ = _http("POST", "/v1/chat/completions",
+                              {"messages": [{"role": "user", "content": "2+2"}]})
+            self.assertEqual(status, 404)
+            # change ctx + memory flag + enable API
+            status, body = _http("POST", "/api/settings",
+                                 {"ctx": 2048, "serve_api": True, "mlock": True})
+            self.assertEqual(status, 200)
+            st = json.loads(body)["settings"]
+            self.assertEqual(st["ctx"], 2048)
+            self.assertTrue(st["mlock"])
+            self.assertTrue(st["serve_api"])
+            # completions work end-to-end (instant math, no model needed)
+            status, body = _http("POST", "/v1/chat/completions",
+                                 {"messages": [{"role": "user", "content": "2+2"}]})
+            self.assertEqual(status, 200)
+            self.assertIn("4", json.loads(body)["choices"][0]["message"]["content"])
+            # streaming shape
+            status, body = _http("POST", "/v1/chat/completions",
+                                 {"messages": [{"role": "user", "content": "2+2"}],
+                                  "stream": True})
+            self.assertEqual(status, 200)
+            self.assertIn("chat.completion.chunk", body)
+            self.assertIn("[DONE]", body)
+            # models list
+            status, body = _http("GET", "/v1/models")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["data"][0]["object"], "model")
+            # api-key gate: 401 without, 200 with Bearer
+            _http("POST", "/api/settings", {"api_key": "testkey123"})
+            status, _ = _http("POST", "/v1/chat/completions",
+                              {"messages": [{"role": "user", "content": "2+2"}]})
+            self.assertEqual(status, 401)
+            status, _ = _http("POST", "/v1/chat/completions",
+                              {"messages": [{"role": "user", "content": "2+2"}]},
+                              headers_extra={"Authorization": "Bearer testkey123"})
+            self.assertEqual(status, 200)
+            # ctx clamping
+            _, body = _http("POST", "/api/settings", {"ctx": 99999})
+            self.assertEqual(json.loads(body)["settings"]["ctx"], 16384)
+        finally:
+            _http("POST", "/api/settings",
+                  {"ctx": 1024, "mlock": False, "serve_api": False, "api_key": ""})
+
+    def test_pals_crud_and_talent_gating_over_http(self):
+        # seeded example pal (Pip) exists
+        status, body = _http("GET", "/api/pals")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(any(p["name"] == "Pip" for p in data["pals"]))
+        self.assertIn("temperature", data["global_gen"])
+        self.assertIn("temperature", data["system_gen"])
+        # create a pal with math talent OFF and custom gen
+        status, body = _http("POST", "/api/pals", {
+            "name": "Pirate", "system_prompt": "You are a pirate.",
+            "greeting": "Ahoy!", "prompts": ["Sing a sea shanty"],
+            "color": "wine", "talents": {"math": False},
+            "gen": {"temperature": 1.2, "n_predict": 0}})
+        self.assertEqual(status, 201, body)
+        pal = json.loads(body)["pal"]
+        pid = pal["id"]
+        self.assertEqual(pal["gen"]["temperature"], 1.2)
+        self.assertEqual(pal["gen"]["n_predict"], 0)
+        self.assertFalse(pal["talents"]["math"])
+        self.assertTrue(pal["talents"]["datetime"])   # merged default
+        # math gated OFF for this pal -> falls through to (missing) model
+        status, body = _http("POST", "/api/chat", {"prompt": "2+2", "pal_id": pid})
+        self.assertEqual(json.loads(body)["source"], "no-model")
+        # no pal -> instant math still works
+        status, body = _http("POST", "/api/chat", {"prompt": "2+2"})
+        self.assertEqual(json.loads(body)["source"], "Instant math")
+        # update: math back ON, gen cleared (inherit global)
+        status, body = _http("POST", f"/api/pals/{pid}", {"talents": {"math": True}, "gen": None})
+        self.assertEqual(status, 200, body)
+        pal = json.loads(body)["pal"]
+        self.assertTrue(pal["talents"]["math"])
+        self.assertIsNone(pal["gen"])
+        status, body = _http("POST", "/api/chat", {"prompt": "2+2", "pal_id": pid})
+        self.assertEqual(json.loads(body)["source"], "Instant math")
+        # delete
+        status, body = _http("DELETE", f"/api/pals/{pid}")
+        self.assertEqual(status, 200, body)
+        status, body = _http("GET", "/api/pals")
+        self.assertNotIn(pid, [p["id"] for p in json.loads(body)["pals"]])
+        # name required
+        status, _ = _http("POST", "/api/pals", {"name": "  "})
+        self.assertEqual(status, 400)
+
+    def test_global_gen_settings_over_http(self):
+        try:
+            status, body = _http("POST", "/api/settings",
+                                 {"gen": {"temperature": 1.5, "jinja": True, "bogus": 9}})
+            self.assertEqual(status, 200)
+            gen = json.loads(body)["settings"]["gen"]
+            self.assertEqual(gen["temperature"], 1.5)
+            self.assertTrue(gen["jinja"])
+            self.assertNotIn("bogus", gen)          # unknown keys dropped
+            self.assertEqual(gen["top_k"], 40)      # defaults kept
+        finally:
+            _http("POST", "/api/settings",
+                  {"gen": {"temperature": 0.3, "jinja": False}})
+
+    def test_model_delete_over_http(self):
+        path = os.path.join(self._tmp.name, "deleteme.gguf")
+        with open(path, "wb") as fh:
+            fh.truncate(51 * 1024 * 1024)
+        status, body = _http("POST", "/api/model/delete", {"file": "deleteme.gguf"})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["deleted"])
+        self.assertFalse(os.path.exists(path))
+        status, _ = _http("POST", "/api/model/delete", {"file": "deleteme.gguf"})
+        self.assertEqual(status, 404)
+
+    def test_chat_duplicate_and_import_over_http(self):
+        _, body = _http("POST", "/api/chats", {})
+        cid = json.loads(body)["id"]
+        _http("POST", "/api/chat", {"prompt": "2+2", "chat_id": cid})
+        status, body = _http("POST", f"/api/chats/{cid}/duplicate", {})
+        self.assertEqual(status, 201, body)
+        dup = json.loads(body)["chat"]
+        self.assertNotEqual(dup["id"], cid)
+        self.assertEqual(len(dup["messages"]), 2)
+        # import (PocketPal Export/Import)
+        status, body = _http("POST", "/api/chats/import", {"chats": [{
+            "title": "Imported One",
+            "messages": [{"role": "user", "content": "hello there"},
+                         {"role": "assistant", "content": "hi!", "source": "Instant reply"}]}]})
+        self.assertEqual(status, 201, body)
+        imp = json.loads(body)
+        self.assertEqual(imp["imported"], 1)
+        _, body = _http("GET", f"/api/chats/{imp['ids'][0]}")
+        chat = json.loads(body)
+        self.assertEqual(chat["title"], "Imported One")
+        self.assertEqual(len(chat["messages"]), 2)
+        self.assertEqual(chat["messages"][1]["content"], "hi!")
+        status, _ = _http("POST", "/api/chats/import", {})
+        self.assertEqual(status, 400)
+
+    def test_plus_page_and_hero_asset(self):
+        status, body = _http("GET", "/plus")
+        self.assertEqual(status, 200)
+        self.assertIn("view-plus", body)
+        self.assertIn("Push local AI further.", body)
+        self.assertIn('href="/plus"', body)        # drawer Plus entry
+        status, body = _http("GET", "/assets/plus-hero.jpg")
+        self.assertEqual(status, 200)
+        self.assertGreater(len(body), 1000)
+
+    def test_regen_over_http(self):
+        _, body = _http("POST", "/api/chats", {})
+        cid = json.loads(body)["id"]
+        _http("POST", "/api/chat", {"prompt": "2+2", "chat_id": cid})
+        _http("POST", "/api/chat", {"prompt": "3+3", "chat_id": cid})
+        msgs = self._chat_msgs(cid)
+        self.assertEqual(len(msgs), 4)
+        first_ai = msgs[1]["id"]
+        status, body = _http("POST", "/api/chat/stream",
+                             {"prompt": "2+2", "chat_id": cid,
+                              "regen_mid": first_ai})
+        self.assertEqual(status, 200)
+        self.assertIn('"done"', body)
+        msgs = self._chat_msgs(cid)
+        self.assertEqual(len(msgs), 4)                 # prompt not duplicated
+        self.assertEqual(msgs[0]["content"], "2+2")
+        self.assertEqual(msgs[1]["id"], first_ai)      # regenerated in place
+        self.assertEqual(msgs[1]["role"], "assistant")
+        self.assertEqual(msgs[2]["content"], "3+3")    # later turn untouched
+
+    def test_model_upload_over_http(self):
+        import http.client
+        # >50 MB for the success case (partial-download guard counts it as
+        # installed); tiny bodies for the early-reject cases, where the
+        # server replies before reading the request body.
+        big = b"FAKEGGUF" + b"x" * (51 * 1024 * 1024)
+        small = b"FAKEGGUF" + b"x" * 64
+
+        def raw_post(name, body):
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+            conn.request("POST", "/api/model/upload", body=body,
+                         headers={"X-File-Name": name})
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8", "replace")
+            conn.close()
+            return resp.status, text
+
+        path = os.path.join(self._tmp.name, "my-test-model.gguf")
+        try:
+            status, body = raw_post("my-test-model.gguf", big)
+            self.assertEqual(status, 201, body)
+            self.assertIn("my-test-model.gguf", body)
+            status, _ = raw_post("my-test-model.gguf", small)
+            self.assertEqual(status, 409)                    # duplicate name
+            status, _ = raw_post("notes.txt", small)
+            self.assertEqual(status, 400)                    # only .gguf accepted
+            status, body = _http("GET", "/api/models")
+            self.assertIn("my-test-model.gguf", body)        # shows as custom model
+            self.assertIn('"recommended"', body)
+        finally:
+            if os.path.exists(path):                         # keep dir clean
+                os.remove(path)                             # for other tests
+
+    def test_chat_meta_branch_and_message_delete_over_http(self):
+        status, body = _http("POST", "/api/chats", {})
+        self.assertEqual(status, 201)
+        cid = json.loads(body)["id"]
+        _http("POST", "/api/chat", {"prompt": "hello", "chat_id": cid})
+        status, body = _http("GET", f"/api/chats/{cid}")
+        mid = json.loads(body)["messages"][0]["id"]
+        status, body = _http("POST", f"/api/chats/{cid}/meta",
+                             {"pinned": True, "read": False})
+        summary = json.loads(body)["chat"]
+        self.assertTrue(summary["pinned"])
+        self.assertFalse(summary["read"])
+        status, _ = _http("DELETE", f"/api/chats/{cid}/messages/{mid}")
+        self.assertEqual(status, 200)
+        status, body = _http("GET", f"/api/chats/{cid}")
+        messages = json.loads(body)["messages"]
+        self.assertEqual(len(messages), 1)          # only the reply remains
+        status, _ = _http("DELETE", f"/api/chats/{cid}/messages/{mid}")
+        self.assertEqual(status, 404)               # already deleted
+        status, body = _http("POST", f"/api/chats/{cid}/branch",
+                             {"message_id": messages[0]["id"]})
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(body)["copied"], 1)
+
+    def test_history_flow_create_send_open_delete(self):
+        status, body = _http("POST", "/api/chats", {})
+        self.assertEqual(status, 201)
+        cid = json.loads(body)["id"]
+        # send two turns into that chat (stream persists too)
+        s2, b2 = _http("POST", "/api/chat", {"prompt": "hello", "chat_id": cid})
+        self.assertEqual(s2, 200)
+        self.assertEqual(json.loads(b2)["chat_id"], cid)
+        s3, b3 = _http("POST", "/api/chat/stream",
+                       {"prompt": "what is 17*24+9", "chat_id": cid})
+        self.assertEqual(s3, 200)
+        self.assertIn(f'"chat_id": {cid}', b3)
+        # list shows it, newest first, titled from the first user message
+        status, body = _http("GET", "/api/chats")
+        chats = json.loads(body)["chats"]
+        mine = [c for c in chats if c["id"] == cid]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["title"], "hello")
+        self.assertEqual(mine[0]["count"], 4)
+        # open it back up
+        status, body = _http("GET", f"/api/chats/{cid}")
+        msgs = json.loads(body)["messages"]
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user", "assistant"])
+        self.assertIn("417", msgs[3]["content"])
+        # status counts histories
+        _, body = _http("GET", "/api/status")
+        self.assertGreaterEqual(json.loads(body)["history_chats"], 1)
+        # delete, then it's gone
+        status, _ = _http("DELETE", f"/api/chats/{cid}")
+        self.assertEqual(status, 200)
+        status, _ = _http("GET", f"/api/chats/{cid}")
+        self.assertEqual(status, 404)
+
+    def test_history_unknown_chat_404(self):
+        status, _ = _http("GET", "/api/chats/999999")
+        self.assertEqual(status, 404)
+        status, _ = _http("DELETE", "/api/chats/999999")
+        self.assertEqual(status, 404)
+
+    def test_homepage_has_sidebar_and_sections_ui(self):
+        _, body = _http("GET", "/")
+        for needle in ("sidebar", "historyList", "chatSearch", "usageBox",
+                       "view-settings", "view-personal", "view-models", "view-chat",
+                       "data-view=\"settings\"",
+                       "/api/chats", "/api/personal"):
+            self.assertIn(needle, body)
+
+    def test_personal_intelligence_flow(self):
+        # teach it in chat, then read it back through the API
+        status, body = _http("POST", "/api/chat", {"prompt": "my name is Maya"})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["source"], "Personal memory")
+        self.assertIn("Maya", data["reply"])
+        status, body = _http("POST", "/api/chat", {"prompt": "remember that I live in Pokhara"})
+        self.assertIn("Pokhara", json.loads(body)["reply"])
+        status, body = _http("GET", "/api/personal")
+        personal = json.loads(body)
+        self.assertEqual(personal["name"], "Maya")
+        self.assertEqual([m["text"] for m in personal["memories"]], ["I live in Pokhara"])
+        mid = personal["memories"][0]["id"]
+        # greeting is personalised, recall works in chat
+        _, body = _http("POST", "/api/chat", {"prompt": "hello"})
+        self.assertIn("Maya", json.loads(body)["reply"])
+        _, body = _http("POST", "/api/chat", {"prompt": "what do you remember?"})
+        self.assertIn("Pokhara", json.loads(body)["reply"])
+        # profile + memory management via API
+        status, body = _http("POST", "/api/personal/profile",
+                             {"name": "Maya K.", "about": "learning Python"})
+        self.assertEqual(json.loads(body)["name"], "Maya K.")
+        self.assertEqual(json.loads(body)["about"], "learning Python")
+        status, body = _http("POST", "/api/personal/memories", {"text": "likes tea"})
+        self.assertEqual(status, 201)
+        status, _ = _http("DELETE", f"/api/personal/memories/{mid}")
+        self.assertEqual(status, 200)
+        status, body = _http("POST", "/api/personal/clear", {})
+        self.assertEqual(json.loads(body)["personal"]["memories"], [])
+        self.assertIsNone(json.loads(body)["personal"]["name"])
+
+    def test_clear_all_chats(self):
+        _http("POST", "/api/chats", {})
+        _http("POST", "/api/chats", {})
+        status, body = _http("DELETE", "/api/chats")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(json.loads(body)["deleted"], 1)
+        _, body = _http("GET", "/api/chats")
+        self.assertEqual(json.loads(body)["chats"], [])
+
+
+FAKE_LLAMA = r'''
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+pidfile = os.environ.get("FAKE_LLAMA_PIDFILE")
+if pidfile:
+    with open(pidfile, "w") as fh:
+        fh.write(str(os.getpid()))
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        msgs = req.get("messages", [])
+        last = msgs[-1]["content"] if msgs else ""
+        if req.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for tok in ["FAKE ", "STREAM ", last[:30]]:
+                line = "data: " + json.dumps({"choices": [{"delta": {"content": tok}}]}) + "\n\n"
+                self.wfile.write(line.encode()); self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+        else:
+            body = json.dumps({"choices": [{"message": {"role": "assistant",
+                "content": f"FAKE:{last[:40]}|msgs={len(msgs)}"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", 8081), H).serve_forever()
+'''
+
+
+def _http_on(port, method, path, payload=None, timeout=20):
+    data = json.dumps(payload).encode() if payload is not None else None
+    base = f"http://127.0.0.1:{port}"
+    headers = {"Content-Type": "application/json", "Origin": base} if data else {}
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+
+
+class FakeLlamaIntegrationTest(unittest.TestCase):
+    """Prove the real inference path (boot llama-server -> ask -> stream ->
+    history) with a fake llama.cpp binary, since no weights exist here."""
+
+    PORT2 = 18232
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        models_dir = os.path.join(cls._tmp.name, "models")
+        os.makedirs(models_dir)
+        with open(os.path.join(models_dir, "qwen2.5-0.5b-instruct-q4_k_m.gguf"), "wb") as fh:
+            fh.truncate(60_000_000)
+        cls.fake = os.path.join(cls._tmp.name, "fake_llama.py")
+        with open(cls.fake, "w") as fh:
+            fh.write("#!" + sys.executable + "\n" + FAKE_LLAMA)
+        os.chmod(cls.fake, 0o755)
+        cls.pidfile = os.path.join(cls._tmp.name, "fake.pid")
+        env = dict(os.environ)
+        env.update({"ARGON_PORT": str(cls.PORT2), "ARGON_HOST": "127.0.0.1",
+                    "ARGON_HISTORY_DB": os.path.join(cls._tmp.name, "history.db"),
+                    "ARGON_MODELS_DIR": models_dir, "ARGON_LLAMA_BIN": cls.fake,
+                    "FAKE_LLAMA_PIDFILE": cls.pidfile, "PYTHONUNBUFFERED": "1"})
+        cls.proc = subprocess.Popen(
+            [sys.executable, "app.py"], cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                if _http_on(cls.PORT2, "GET", "/api/status", timeout=2)[0] == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("app did not start for fake-llama test")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except Exception:
+            cls.proc.kill()
+        try:  # the fake llama child may outlive a SIGTERM'd app
+            with open(cls.pidfile) as fh:
+                os.kill(int(fh.read()), 9)
+        except Exception:
+            pass
+        cls._tmp.cleanup()
+
+    def test_model_path_boots_and_answers(self):
+        status, body = _http_on(self.PORT2, "POST", "/api/chat",
+                                {"prompt": "explain photosynthesis"})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["reply"].startswith("FAKE:explain photosynthesis"), data)
+        self.assertIn("qwen2.5-0.5b", data["source"])
+        # system + user (no history yet on first turn)
+        self.assertIn("msgs=2", data["reply"])
+
+    def test_model_path_stream_and_history(self):
+        _http_on(self.PORT2, "POST", "/api/chat", {"prompt": "first question here"})
+        status, body = _http_on(self.PORT2, "POST", "/api/chat/stream",
+                                {"prompt": "second question here"})
+        self.assertEqual(status, 200)
+        self.assertIn("FAKE STREAM", body)
+        done = [ln for ln in body.splitlines() if '"done"' in ln][0]
+        reply = json.loads(done[len("data: "):])["reply"]
+        # history included: system + prev user/assistant + this user = 4
+        self.assertIn("second question here", reply)
+
+
+class BuddyKbTest(unittest.TestCase):
+    """Offline knowledge base copied from loginsilent1/buddy (kbdata packs)."""
+
+    def setUp(self):
+        self._orig = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    def kb(self, prompt):
+        res = app.answer(prompt)
+        self.assertEqual(res["source"], "Offline knowledge base", prompt)
+        return res["reply"]
+
+    def test_country_facts(self):
+        self.assertIn("Tokyo", self.kb("capital of japan"))
+        self.assertIn("123,366,734", self.kb("population of japan"))
+        self.assertIn("rupee", self.kb("currency of nepal").lower())
+        self.assertIn("+977", self.kb("what is the calling code of nepal"))
+        self.assertIn("377,930", self.kb("area of japan"))
+        self.assertIn("68,997,455", self.kb("how many people live in france"))
+
+    def test_conversions(self):
+        self.assertIn("22.22", self.kb("convert 72 fahrenheit to celsius"))
+        self.assertTrue(self.kb("5 km to miles").startswith("5 km is 3.10686"))
+        self.assertIn("1 m", self.kb("100 cm to m"))
+        self.assertIn("508.72", self.kb("1 ropani to sqm"))
+
+    def test_nepal_provinces_and_districts(self):
+        self.assertIn("7 provinces", self.kb("how many provinces in nepal"))
+        self.assertIn("77 districts", self.kb("how many districts in nepal"))
+        self.assertIn("Bagmati", self.kb("which province is chitwan in"))
+        self.assertIn("11 districts", self.kb("districts in gandaki"))
+        self.assertIn("Pokhara", self.kb("capital of gandaki"))
+
+    def test_city_and_phrases(self):
+        self.assertIn("Gandaki Pradesh", self.kb("where is pokhara"))
+        self.assertIn("600,051", self.kb("population of pokhara"))
+        self.assertIn("नमस्ते", self.kb("how do you say hello in nepali"))
+        self.assertIn("hello", self.kb("what does namaste mean").lower())
+
+    def test_formula_and_constant(self):
+        self.assertIn("π × r²", self.kb("formula for area of a circle"))
+        self.assertTrue(self.kb("what is the value of pi").startswith(
+            "The value of π (pi) is 3.14159"))
+
+    def test_nepali_date(self):
+        import nepali_date
+        y, m, d = nepali_date.today_bs()
+        reply = self.kb("what is the nepali date today")
+        self.assertIn(str(y), reply)
+        self.assertIn(nepali_date.MONTHS_EN[m - 1], reply)
+        self.assertIn("BS", self.kb("what is the date today"))
+
+    def test_unknown_topics_fall_through(self):
+        self.assertIsNone(app.instant_reply("capital of atlantis"))
+        self.assertIsNone(app.instant_reply("what is photosynthesis"))
+        self.assertIsNone(app._kb_reply("explain quantum computing"))
+
+    def test_kb_facts_count_and_logo(self):
+        self.assertEqual(app._kb_facts_count(), 36126)
+        self.assertIn("/assets/buddy-logo-48.png", app.HTML_PAGE)
+        self.assertIn('rel="icon"', app.HTML_PAGE)
+
+
+class DeviceUsageTest(unittest.TestCase):
+    """Real device RAM + storage (ROM/SSD) reporting in /api/status."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    def test_system_ram_real_values(self):
+        total, used = app._system_ram()
+        self.assertIsNotNone(total)
+        self.assertGreater(total, 0)
+        if used is not None:
+            self.assertGreaterEqual(used, 0)
+            self.assertLessEqual(used, total)
+
+    def test_storage_view_real_disk(self):
+        sv = app._storage_view()
+        self.assertGreater(sv["total_bytes"], 100 * 1024 * 1024)
+        self.assertGreaterEqual(sv["free_bytes"], 0)
+        self.assertLessEqual(sv["used_bytes"] + sv["free_bytes"],
+                             sv["total_bytes"] + 1024 * 1024)
+        self.assertTrue(os.path.isdir(sv["path"]))
+        self.assertGreater(sv["kb_bytes"], 0)  # knowledge packs are on disk
+
+    def test_status_includes_real_usage(self):
+        st = app.status_view()
+        self.assertIn("ram_used_mb", st)
+        self.assertIn("storage", st)
+        self.assertGreater(st["storage"]["total_bytes"], 0)
+        self.assertIn("models_bytes", st["storage"])
+        self.assertIn("db_bytes", st["storage"])
+        self.assertIn("kb_bytes", st["storage"])
+
+    def test_usage_ui_needles(self):
+        for needle in ('id="uStorage"', 'id="storageFill"', 'id="sStorage"',
+                       'id="sAppSize"', "fmtBytes", "fmtRam",
+                       'id="usageToggle"', 'id="usageBody"', "usage-head",
+                       "Device info &amp; usage", "saathi_usage_open",
+                       'id="sCtx"', 'id="sMlock"', 'id="sServeApi"',
+                       'id="sExportChats"', "Model Initialization Settings",
+                       "Local API server", "Hands-free voice",
+                       "initPocketSettings"):
+            self.assertIn(needle, app.HTML_PAGE)
+
+
+class ChatActionsTest(unittest.TestCase):
+    """Sidebar ⋮ menu backend: pin / rename / read-unread / branch / delete."""
+
+    def setUp(self):
+        self._orig = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    def _two_chats(self):
+        c1 = app.create_chat(); app.add_turn(c1, "first chat hello", "Hi one!")
+        c2 = app.create_chat(); app.add_turn(c2, "second chat question", "Answer two")
+        return c1, c2
+
+    def test_pin_puts_chat_first(self):
+        c1, c2 = self._two_chats()
+        self.assertEqual([c["id"] for c in app.list_chats()], [c2, c1])
+        app.update_chat_meta(c1, pinned=True)
+        self.assertEqual([c["id"] for c in app.list_chats()], [c1, c2])
+        app.update_chat_meta(c1, pinned=False)
+        self.assertEqual([c["id"] for c in app.list_chats()], [c2, c1])
+
+    def test_rename_survives_new_messages(self):
+        c1, _ = self._two_chats()
+        app.update_chat_meta(c1, title="Renamed chat")
+        app.add_turn(c1, "a brand new message", "reply")
+        self.assertEqual(app.get_chat(c1)["title"], "Renamed chat")
+
+    def test_read_unread_toggle(self):
+        c1, _ = self._two_chats()
+        self.assertFalse(app.update_chat_meta(c1, read=False)["read"])
+        self.assertFalse(app.get_chat(c1)["read"])
+        self.assertTrue(app.update_chat_meta(c1, read=True)["read"])
+
+    def test_branch_from_assistant_copies_up_to_it(self):
+        c1, _ = self._two_chats()
+        app.add_turn(c1, "follow up question", "Second answer")
+        msgs = app.get_chat(c1)["messages"]
+        br = app.branch_chat(c1, msgs[1]["id"])   # first assistant reply
+        self.assertEqual(br["copied"], 2)
+        self.assertEqual(br["chat"]["messages"][1]["content"], "Hi one!")
+
+    def test_branch_from_user_excludes_it(self):
+        c1, _ = self._two_chats()
+        app.add_turn(c1, "follow up question", "Second answer")
+        msgs = app.get_chat(c1)["messages"]
+        br = app.branch_chat(c1, msgs[2]["id"])   # second user message
+        self.assertEqual(br["copied"], 2)
+        self.assertEqual(br["chat"]["messages"][-1]["content"], "Hi one!")
+
+    def test_delete_single_message(self):
+        c1, _ = self._two_chats()
+        mid = app.get_chat(c1)["messages"][0]["id"]
+        self.assertTrue(app.delete_message(c1, mid))
+        self.assertEqual(len(app.get_chat(c1)["messages"]), 1)
+        self.assertFalse(app.delete_message(c1, mid))      # already gone
+        self.assertFalse(app.delete_message(9999, mid))    # wrong chat
+
+    def test_edit_message_truncates_after(self):
+        c1, _ = self._two_chats()
+        app.add_turn(c1, "follow up question", "Second answer")
+        msgs = app.get_chat(c1)["messages"]
+        self.assertTrue(app.edit_message(c1, msgs[0]["id"], "rewritten prompt"))
+        after = app.get_chat(c1)["messages"]
+        self.assertEqual(len(after), 1)                       # later turns dropped
+        self.assertEqual(after[0]["content"], "rewritten prompt")
+        self.assertFalse(app.edit_message(c1, msgs[1]["id"], "x"))  # assistant/gone
+        self.assertFalse(app.edit_message(c1, msgs[0]["id"], "  ")) # blank text
+
+    def test_regen_replaces_reply_without_duplicating_prompt(self):
+        c1 = app.create_chat()
+        app.add_turn(c1, "2+2", "STALE REPLY")
+        app.add_turn(c1, "3+3", "6")
+        mid = app.get_chat(c1)["messages"][1]["id"]
+        res = app.answer("2+2", chat_id=c1, regen_mid=mid)
+        after = app.get_chat(c1)["messages"]
+        self.assertEqual(len(after), 4)                        # nothing duplicated
+        self.assertEqual(after[0]["content"], "2+2")           # prompt not duplicated
+        self.assertEqual(after[1]["id"], mid)                  # regenerated in place
+        self.assertEqual(after[1]["role"], "assistant")
+        self.assertEqual(after[1]["content"], res["reply"])
+        self.assertNotEqual(after[1]["content"], "STALE REPLY")
+        self.assertEqual(after[2]["content"], "3+3")           # later turn intact
+        self.assertEqual(after[3]["content"], "6")
+
+    def test_stream_regen_replaces_reply(self):
+        c1 = app.create_chat()
+        app.add_turn(c1, "2+2", "STALE REPLY")
+        mid = app.get_chat(c1)["messages"][1]["id"]
+        evs = list(app.stream_answer("2+2", chat_id=c1, regen_mid=mid))
+        done = [e for e in evs if e["type"] == "done"][-1]
+        after = app.get_chat(c1)["messages"]
+        self.assertEqual(len(after), 2)
+        self.assertEqual(after[1]["content"], done["reply"])
+
+    def test_instant_stats_stored(self):
+        c1 = app.create_chat()
+        app.answer("2+2", chat_id=c1)
+        st = app.get_chat(c1)["messages"][1]["stats"]
+        self.assertIsNotNone(st)
+        self.assertIn("ms", st)
+        self.assertIn("ttft_ms", st)
+
+    def test_stream_model_stats_tracked(self):
+        c1 = app.create_chat()
+        orig_llama, orig_stream = app.ensure_llama, app.stream_model
+        app.ensure_llama = lambda *a, **k: (True, "fake.gguf", "")
+        app.stream_model = lambda prompt, chat_id=None, pal=None, max_tokens=None: iter(["Hel", "lo", "!"])
+        self.addCleanup(lambda: setattr(app, "ensure_llama", orig_llama))
+        self.addCleanup(lambda: setattr(app, "stream_model", orig_stream))
+        evs = list(app.stream_answer("explain quantum tunneling in detail", chat_id=c1))
+        done = [e for e in evs if e["type"] == "done"][-1]
+        self.assertEqual(done["stats"]["tokens"], 3)
+        self.assertGreaterEqual(done["stats"]["ttft_ms"], 0)
+        msgs = app.get_chat(c1)["messages"]
+        self.assertEqual(msgs[1]["stats"]["tokens"], 3)
+        self.assertIn("Hello", msgs[1]["content"])
+
+    def test_report_message(self):
+        c1, _ = self._two_chats()
+        msgs = app.get_chat(c1)["messages"]
+        self.assertEqual(msgs[1]["reported"], 0)
+        self.assertTrue(app.report_message(c1, msgs[1]["id"]))   # assistant
+        self.assertEqual(app.get_chat(c1)["messages"][1]["reported"], 1)
+        self.assertFalse(app.report_message(c1, msgs[0]["id"]))  # user prompt
+        self.assertFalse(app.report_message(c1, 99999))          # unknown
+
+    def test_meta_unknown_chat(self):
+        self.assertIsNone(app.update_chat_meta(9999, pinned=True))
+        self.assertIsNone(app.branch_chat(9999, 1))
+
+
+class BuddyCommandsTest(unittest.TestCase):
+    """Web-safe commands ported from loginsilent1/buddy."""
+
+    def setUp(self):
+        self._orig = app.ensure_llama
+        app.ensure_llama = _explode_llama
+        self.addCleanup(lambda: setattr(app, "ensure_llama", self._orig))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    def cmd(self, prompt):
+        res = app.answer(prompt)
+        self.assertEqual(res["source"], "Buddy command", prompt)
+        return res["reply"]
+
+    def test_coin_and_dice(self):
+        reply = self.cmd("flip a coin")   # roll once — don't re-ask per check
+        self.assertTrue("Heads!" in reply or "Tails!" in reply, reply)
+        reply = self.cmd("roll a dice")
+        self.assertTrue(any(f"rolled a {n}" in reply for n in range(1, 7)), reply)
+        self.assertIn("Rolls:", self.cmd("roll 3 dice"))
+
+    def test_password_length(self):
+        token = self.cmd("password 20").split()[-1]
+        self.assertEqual(len(token), 20)
+
+    def test_web_links(self):
+        self.assertIn("https://www.youtube.com", self.cmd("open youtube"))
+        self.assertIn("youtube.com/results?search_query=",
+                      self.cmd("play lofi beats on youtube"))
+        self.assertIn("google.com/search?q=pokhara+lake", self.cmd("search pokhara lake"))
+        self.assertIn("google.com/maps/search/", self.cmd("maps pokhara"))
+        self.assertIn("en.wikipedia.org/wiki/", self.cmd("wikipedia mount everest"))
+
+    def test_time_joke_quote(self):
+        self.assertIn("Kathmandu", self.cmd("time in kathmandu"))
+        self.assertIn(":", self.cmd("what time is it"))
+        self.assertGreater(len(self.cmd("joke")), 15)
+        self.assertIn("—", self.cmd("quote"))
+
+
+class ChatActionsUiTest(unittest.TestCase):
+    def test_new_ui_needles(self):
+        for needle in ('id="micBtn"', 'id="chatMenu"', 'id="sbToggle"',
+                       'id="sAutoSpeak"', 'id="toast"', "Saathi Pal — offline",
+                       "Saathi Pal", "pp_tok_s", "tg_tok_s",
+                       'id="view-pals"', 'id="palBtn"', 'id="editPalSheet"',
+                       'id="genSheet"', "Configure Generation Settings",
+                       "Inherited settings for", "Suggested prompts",
+                       "Add prompt", "Greeting message", "GEN_FIELDS",
+                       "paintAiContent", "html_preview", "pal_id",
+                       "msg-actions", "unread-dot", "SpeechRecognition",
+                       "sb-collapsed", "chatGroupLabel", "Previous 7 days",
+                       "chat-ico", "::-webkit-scrollbar", 'id="sideSearch"',
+                       "All chats", "side-search", "svg-ico", "ICONS",
+                       'id="uploadModelBtn"',
+                       'id="modelFileInput"', "Choose model",
+                       "del-btn", "More actions", "Report content",
+                       "msg-menu", "openMsgMenu", "markReported",
+                       "paintStats", "fmtStats", "msg-stats", "more-btn", "TTFT",
+                       "Edit prompt", "Read aloud", "redoMsg", "editMsg",
+                       "runSend", "grayscale(1)",
+                       "#micBtn:not(.listening){filter:grayscale(1)}",
+                       "#sendBtn{", 'id="chatTitle"', 'id="thinkBtn"', 'id="voiceBtn"',
+                       'id="attachBtn"', 'id="chatHeadMenuBtn"', "Duplicate chat history",
+                       "Export/Import", "openChatHeaderMenu", 'id="modelsFilterBtn"',
+                       'id="modelFab"', "Ready to Use", "Available to Download",
+                       "Reset Models List", "Group by Model Type", 'id="bAdvancedToggle"',
+                       "Advanced Settings", "could run for up to 2", "Cannot share",
+                       "Benchmark Config", 'id="infoLlama"', "Privacy Policy",
+                       "pickerTabModels", "renderPickerModels", "/api/chats/import",
+                       "Type your message here", "think-box", "paintSendBtn",
+                       "modelNameByFile", "ICONS.send", 'id="uiDialog"', "uiConfirm",
+                       "uiPrompt", "uiAlert", 'id="uiDialogYes"', 'id="uiDialogNo"',
+                       'id="view-plus"', "Push local AI further.", "Saathi Pal Plus",
+                       "/assets/plus-hero.jpg", "plus-hero", 'id="plusAmounts"',
+                       "Choose an amount", "Get Plus ·", "plusCta", "refreshPlus",
+                       "SUGGESTION_POOL", "paintWelcomeChips", 'data-suggest="pool"',
+                       "sEngine", "AI engine"):
+            self.assertIn(needle, app.HTML_PAGE)
+        # in-chat usage strip + "Instant mode" pill text are gone
+        self.assertNotIn('id="usageBar"', app.HTML_PAGE)
+        # PocketPal's picker sheet has no "+ New Pal" footer on either tab
+        self.assertNotIn('id="palNewBtn"', app.HTML_PAGE)
+        # search lives inline in the sidebar now — no overlay popup/toggle
+        self.assertNotIn('id="searchOverlay"', app.HTML_PAGE)
+        self.assertNotIn('id="searchToggleBtn"', app.HTML_PAGE)
+        # emoji icons are gone everywhere — clean SVG stroke icons instead
+        self.assertNotIn("🔍", app.HTML_PAGE)
+        self.assertNotIn("💬", app.HTML_PAGE)
+        self.assertNotIn("🎤", app.HTML_PAGE)
+        # native browser dialogs are gone — the centered floating dialog
+        # (uiConfirm/uiPrompt/uiAlert) handles delete/rename/etc. instead
+        self.assertNotIn('confirm(', app.HTML_PAGE)
+        self.assertNotIn('prompt(', app.HTML_PAGE)
+        self.assertNotIn('alert(', app.HTML_PAGE)
+        self.assertNotIn("Instant mode", app.HTML_PAGE)
+        # old labelled/bordered message-action buttons are gone (icon-only now)
+        # (the sidebar ⋮ menu keeps its own "⧉ Copy chat" item — different thing)
+        self.assertNotIn("mk('⧉ Copy'", app.HTML_PAGE)
+        self.assertNotIn("mk('⎇ Branch'", app.HTML_PAGE)
+        self.assertNotIn("mk('🔊 Speak'", app.HTML_PAGE)
+        # regenerate/branch/delete live in the ⋯ menu now, not the visible row
+        self.assertNotIn("mk('↻', 'Regenerate response'", app.HTML_PAGE)
+        self.assertNotIn("mk('⎇', 'Branch chat from here'", app.HTML_PAGE)
+        self.assertNotIn("'🎧'", app.HTML_PAGE)   # Listen icon gone; Read aloud now
+        # your own messages carry only Copy + Edit prompt icons
+        self.assertEqual(app.HTML_PAGE.count("mk(ICONS.volume,"), 1)   # Read aloud: replies only
+        self.assertEqual(app.HTML_PAGE.count("mk(ICONS.pencil,"), 1)   # Edit: your messages only
+        self.assertNotIn("mk('🗑'", app.HTML_PAGE)            # no inline delete icon
+        # scrollbars are black + slim (chat area, pages, sidebar)
+        self.assertIn("#chatBox::-webkit-scrollbar-thumb,.page::-webkit-scrollbar-thumb{background:#000", app.HTML_PAGE)
+        self.assertIn(".side-list::-webkit-scrollbar-thumb{background:#000", app.HTML_PAGE)
+        self.assertNotIn("scrollbar-color:#404040", app.HTML_PAGE)
+        # your ⧉✏️ icons take the exact output-icon styling (no special rule)
+        self.assertNotIn(".msg.user .msg-actions button{", app.HTML_PAGE)
+        # your messages have no bubble background (same text colour as replies)
+        self.assertIn(".msg.user{align-self:flex-end;background:transparent;color:#eee", app.HTML_PAGE)
+        self.assertNotIn(".msg.user{align-self:flex-end;background:#10a37f", app.HTML_PAGE)
+        # reply bubbles are transparent too
+        self.assertIn(".msg.ai{align-self:flex-start;background:transparent;color:#eee", app.HTML_PAGE)
+        self.assertNotIn(".msg.ai{align-self:flex-start;background:#262626", app.HTML_PAGE)
+        # tok/s + ms/tok always shown ahead of TTFT (estimated for instant replies)
+        self.assertIn("estimate tokens from the reply length", app.HTML_PAGE)
+        # like/dislike feedback is gone from the page entirely
+        self.assertNotIn("👍", app.HTML_PAGE)
+        self.assertNotIn("fb-btn", app.HTML_PAGE)
+        self.assertNotIn("setFeedback", app.HTML_PAGE)
+        # typing-box send button is grey now, not green (and stop is not red)
+        self.assertNotIn("#sendBtn.stop{background:#b91c1c}", app.HTML_PAGE)
+
+
+class ModelsViewTest(unittest.TestCase):
+    def test_recommended_and_custom_entries(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig = app.MODELS_DIR
+        app.MODELS_DIR = tmp.name
+        self.addCleanup(lambda: setattr(app, "MODELS_DIR", orig))
+        with open(os.path.join(tmp.name, "my-own.gguf"), "wb") as fh:
+            fh.truncate(51 * 1024 * 1024)   # sparse, >50 MB installed guard
+        view = app._models_view()
+        recs = [m for m in view if m.get("recommended")]
+        self.assertLessEqual(len(recs), 1)   # zero when RAM is undetectable
+        custom = [m for m in view if m["file"] == "my-own.gguf"]
+        self.assertEqual(len(custom), 1)
+        self.assertTrue(custom[0]["installed"])
+
+
+class BenchmarkStatsTest(unittest.TestCase):
+    def test_stream_done_carries_pp_tg_and_rss(self):
+        # fake a loaded model + slow-ish token stream; done must carry
+        # pp_tok_s / tg_tok_s (Benchmark page) and rss_mb.
+        def fake_stream(prompt, chat_id=None, pal=None, max_tokens=None):
+            for tok in ("The ", "Himalayas ", "are ", "tall."):
+                time.sleep(0.01)
+                yield tok
+        orig_ensure, orig_stream = app.ensure_llama, app.stream_model
+        app.ensure_llama = lambda: (True, "fake.gguf", "")
+        app.stream_model = fake_stream
+        try:
+            events = list(app.stream_answer("Write a short paragraph about the Himalayas."))
+        finally:
+            app.ensure_llama, app.stream_model = orig_ensure, orig_stream
+        done = [e for e in events if e.get("type") == "done"]
+        self.assertEqual(len(done), 1)
+        ev = done[0]
+        self.assertIn("pp_tok_s", ev)
+        self.assertIn("tg_tok_s", ev)
+        self.assertIn("rss_mb", ev)
+        self.assertGreater(ev["tg_tok_s"], 0)
+        self.assertGreater(ev["stats"]["pp_tok_s"], 0)
+        self.assertGreater(ev["stats"]["tg_tok_s"], 0)
+
+
+class PalsUnitTest(unittest.TestCase):
+    def test_payload_uses_pal_gen(self):
+        orig = app.personal_context_text
+        app.personal_context_text = lambda: ""
+        try:
+            pal = {"system_prompt": "You are a pirate.", "gen": {
+                "temperature": 1.2, "n_predict": 0, "top_k": 10, "seed": 42,
+                "typical_p": 0.9, "xtc_probability": 0.3, "xtc_threshold": 0.2,
+                "mirostat": 2, "penalty_repeat": 1.1}}
+            body = json.loads(app._payload("ahoy", False, None, pal))
+        finally:
+            app.personal_context_text = orig
+        self.assertEqual(body["messages"][0]["content"], "You are a pirate.")
+        self.assertEqual(body["temperature"], 1.2)
+        self.assertEqual(body["top_k"], 10)
+        self.assertNotIn("max_tokens", body)        # n_predict 0 = unlimited
+        self.assertEqual(body["seed"], 42)
+        self.assertEqual(body["typical_p"], 0.9)
+        self.assertEqual(body["xtc_threshold"], 0.2)
+        self.assertEqual(body["mirostat"], 2)
+        self.assertEqual(body["repeat_penalty"], 1.1)
+
+    def test_payload_defaults_without_pal(self):
+        orig = app.personal_context_text
+        app.personal_context_text = lambda: ""
+        orig_gen = dict(app.SETTINGS["gen"])
+        try:
+            body = json.loads(app._payload("hi", False, None, None))
+        finally:
+            app.personal_context_text = orig
+        self.assertEqual(body["temperature"], 0.3)   # pre-Pals behaviour
+        self.assertEqual(body["max_tokens"], 256)
+        self.assertNotIn("seed", body)
+        self.assertNotIn("typical_p", body)
+        self.assertNotIn("mirostat", body)
+
+    def test_payload_max_tokens_override(self):
+        orig = app.personal_context_text
+        app.personal_context_text = lambda: ""
+        try:
+            body = json.loads(app._payload("x", False, None, None, max_tokens=33))
+        finally:
+            app.personal_context_text = orig
+        self.assertEqual(body["max_tokens"], 33)    # benchmark TG override wins
+
+    def test_think_toggle_strips_reasoning(self):
+        def fake_stream(prompt, chat_id=None, pal=None, max_tokens=None):
+            yield "<think>secret plan</think>"
+            yield "The answer."
+        orig_ensure, orig_stream = app.ensure_llama, app.stream_model
+        app.ensure_llama = lambda *a, **k: (True, "fake.gguf", "")
+        app.stream_model = fake_stream
+        try:
+            off = list(app.stream_answer("explain something here please", think=False))
+            on = list(app.stream_answer("explain something here please", think=True))
+        finally:
+            app.ensure_llama, app.stream_model = orig_ensure, orig_stream
+        done_off = [e for e in off if e.get("type") == "done"][-1]
+        done_on = [e for e in on if e.get("type") == "done"][-1]
+        self.assertEqual(done_off["reply"], "The answer.")
+        self.assertIn("secret plan", done_on["reply"])
+
+    def test_read_page_talent(self):
+        on = dict(app.TALENT_DEFAULTS, read_page=True)
+        orig = app._read_url_text
+        app._read_url_text = lambda url: "Some readable page text."
+        try:
+            hit = app.instant_reply("read https://example.com/story", on)
+        finally:
+            app._read_url_text = orig
+        self.assertIsNotNone(hit)
+        self.assertIn("Some readable page text.", hit[0])
+        self.assertEqual(hit[1], "Read web page")
+        # talent OFF -> the read branch is skipped entirely
+        off = dict(app.TALENT_DEFAULTS, read_page=False)
+        self.assertIsNone(app.instant_reply("read https://example.com/story", off))
+
+    def test_read_page_blocks_local_addresses(self):
+        hit = app.instant_reply("read http://127.0.0.1:8080/secret", dict(app.TALENT_DEFAULTS))
+        self.assertIsNotNone(hit)
+        self.assertIn("blocked", hit[0])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

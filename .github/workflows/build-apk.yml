@@ -1,0 +1,48 @@
+name: Build Saathi Pal APK
+
+on:
+  push:
+    branches: [arena/408de1bf-argon-omega]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-34 build-tools;34.0.0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.2.1'
+
+      - name: Copy the Python app into the APK project
+        run: |
+          mkdir -p android/app/src/main/python android/app/src/main/assets/chaquo/python android/app/src/main/res/drawable
+          cp app.py models_catalog.py download_models.py buddy_commands.py voice.py language.py nepali_date.py android/app/src/main/python/
+          cp -r kbdata android/app/src/main/assets/chaquo/python/
+          cp -r assets android/app/src/main/assets/chaquo/python/
+          cp assets/buddy-logo-192.png android/app/src/main/res/drawable/ic_launcher.png
+          ls android/app/src/main/python android/app/src/main/assets/chaquo/python
+
+      - name: Build debug APK
+        run: cd android && gradle assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saathi-pal-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -1,218 +1,354 @@
-# ARGON-OMEGA
+# Saathi Pal — offline AI chatbot
 
-100% Offline AI Studio featuring local GGUF inference (`llama-server.exe`), ChatGPT/Gemini-style web UI, VS Code + Antigravity AI IDE, Read-Only System Terminal & Python Sandbox, AI Image Studio & Editor, and SSD Video AI Studio.
+A **100% offline local-AI chatbot** — one job, done fast. It runs on a
+**1 GB RAM phone** (Android/Termux) and on any PC, from the same code, with
+**zero pip dependencies** (Python standard library only).
 
-## How to Use It From Any PC
+> **Saathi Pal** (साथी) means *friend/companion* in Nepali — the app formerly
+> called Argon Lite, renamed to its own unique name, now **Saathi Pal**
+> (your pal). Internal env vars (`ARGON_*`) kept their names.
 
-1. **Clone the repository:**
-   ```powershell
-   git clone https://github.com/loginsilent1/argon-omega.git
-   cd argon-omega
-   ```
+> This branch (`arena/408de1bf-argon-omega`) is the lite rewrite. The full
+> Argon-Omega studio (IDE, image/video, security lab…) is untouched on
+> `master` if you ever want it back.
 
-2. **Download the AI models (`models/*.gguf`):**
-   ```powershell
-   .\download_models.ps1
-   ```
-   *(Or run `python setup_engine.py` / click **📥 Download Brains** inside the UI.)*
+## Quick start
 
-   Windows PowerShell not available (Linux/macOS/WSL)? Use the cross-platform
-   downloader — same filenames, resumable transfers, no extra packages:
+### Phone (Android / Termux) — 1 GB RAM friendly
+1. Install **Termux** (F-Droid/GitHub build), open it, then:
    ```bash
-   pip install -r requirements.txt
-   python download_models.py --recommended      # ~5.5 GB starter set
-   python download_models.py                    # all brains (~33 GB)
-   python download_models.py --list             # show names/sizes
-   python download_models.py --hf-mirror https://hf-mirror.com   # if huggingface.co is blocked
+   pkg install -y git python
+   git clone https://github.com/loginsilent1/argon-omega.git
+   cd argon-omega && git checkout arena/408de1bf-argon-omega
+   bash setup_phone.sh        # detects RAM, downloads the ~400 MB phone model
    ```
+2. Run `python3 app.py`, open <http://127.0.0.1:8080> in the phone browser
+   (or `http://<phone-ip>:8080` from a PC on the same Wi-Fi).
+   The AI runs **PocketPal-style on the phone**: the same native
+   **llama.cpp** library PocketPal embeds in its app, loaded **in-process**
+   via `llama-cpp-python` (installed by `setup_phone.sh`) — the model
+   loads into the app's own process, no separate server binary. If that
+   isn't available, Saathi Pal automatically falls back to the
+   `llama-server` binary (same engine as a subprocess), then instant
+   mode. Settings shows the active **AI engine**; force the server-binary
+   path with `ARGON_ENGINE=server`.
 
-3. **Start Argon-Omega:**
-   ```powershell
-   python app.py
-   ```
-   Open `http://127.0.0.1:8080/` in your browser.
+### PC (Windows / Linux / macOS)
+```powershell
+setup.bat                  # Windows      (or: bash setup.sh)
+python3 download_models.py --list
+python3 app.py             # http://127.0.0.1:8080
+```
 
-   > **Platform note:** bundled `bin/llama-server.exe` is a Windows binary. On
-   > Linux/macOS the web UI, IDE, sandbox, image/video/security panels all run,
-   > but local GGUF chat needs a matching `llama-server` build on port `8081`.
+### Android APK (phone app)
 
-## Demo Brain (works with zero models)
+`android/` contains a small Kotlin shell app that embeds this same
+Python app via Chaquopy: it starts the Saathi Pal server inside the APK
+(on `127.0.0.1:18080`, chats/models in the app's private storage) and
+shows it full-screen in a WebView. GitHub Actions builds it on every
+push to this branch (`.github/workflows/build-apk.yml`) — download the
+`saathi-pal-apk` artifact from the run, or build locally with
+`cd android && gradle assembleDebug` (needs JDK 17 + Android SDK 34).
 
-No GGUF installed? Chat still works through the built-in **Demo Brain**
-(`demo_brain.py`). It is not a language model and does not pretend to be one — it
-routes each prompt to one of three things it can actually do:
+Note: the APK has no llama.cpp engine binary yet, so inside the APK the
+app runs in **instant mode** (greetings, math, facts, memory, pals,
+chat history — the full UI). For full on-device model replies on the
+phone use the Termux setup above (in-process llama.cpp), or the PC
+build.
 
-- **Compute it.** Arithmetic and percentages (AST-whitelisted evaluator), unit
-  conversion (km/mi, kg/lb, °C/°F), SHA-256, base64, UUID v4, word/character counts,
-  primality and factorisation, extractive summaries of pasted text, date and time —
-  all executed, never guessed.
-- **Look it up.** A curated knowledge base of **47 CS/OS/web topics** (deadlock,
-  race conditions, GIL, async, indexes, ACID, HTTP, TLS, DNS, CORS, JWT, containers,
-  Kubernetes, git rebase, RAG, embeddings, quantization, GGUF, profiling, plus AI,
-  LLMs and machine learning, …) written as real explanations with the failure mode for
-  each, plus automatic `X vs Y` comparisons — including reversed phrasings like
-  *“the difference between a thread and a process”*.
-- **Write working code.** **44 runnable recipes** — reverse/palindrome/FizzBuzz,
-  binary search, quicksort, prime sieve, Fibonacci, dedupe, sort-by-value, atomic
-  file writes, retries with backoff, argparse, SQLite, unit tests, dataclasses,
-  asyncio with bounded concurrency, HTTP with timeouts, validation, CSV/JSON, a JS
-  debounce, an HTML page, a Node server — plus **LRU caches, timing decorators,
-  context managers, thread pools, token-bucket rate limiting, logging setup,
-  subprocess, env config, enums/dataclasses, TypeVar/Protocol, top-K with heapq,
-  itertools chunking and pathlib scans**. Every Python recipe is executed by
-  `python selftest.py` (40 of them) and runs as-is.
-- **Coach the work.** **6 playbooks** for the questions that are not lookups: project
-  ideas with a scope ladder, project structure, code-review order, a deliberate
-  practice plan, a five-move debugging method and a testing strategy.
+## Model download setup
 
-Also handled: **`X or Y?` decisions** (SQLite/Postgres, SQL/NoSQL, JWT/sessions,
-pytest/unittest, WebSockets/polling, monorepo/polyrepo), **traceback triage for 20
-failure modes** (IndexError, KeyError, TypeError, NameError, SyntaxError,
-IndentationError, FileNotFoundError, ModuleNotFoundError, JSONDecodeError,
-`database is locked`, `address already in use`, CORS, MemoryError, timeouts,
-segfaults…), and honest scaffolding when no recipe matches — a real skeleton for your
-function name rather than an unrelated snippet.
+| Choice | Model | Download | Device RAM | Notes |
+|---|---|---|---|---|
+| `--phone` *(default)* | Qwen2.5 0.5B Q4_K_M | ~400 MB | **1 GB** | recommended starting point |
+| `--model phone-plus` | Qwen2.5 1.5B Q4_K_M | ~1.0 GB | 2 GB | smarter replies |
+| `--model gemma-1b` | Gemma 3 1B Q4_K_M | ~0.8 GB | 2 GB | strong English |
+| `--model pc` / `--ram-mb 4096` | Qwen2.5 3B Q4_K_M | ~1.9 GB | 4 GB | PC |
+| `--model lfm25-350m` | LFM2.5 350M Q4_K_M | ~220 MB | **1 GB** | Liquid AI tiny hybrid; fastest here, great for extraction/structured replies |
+| `--model qwen35-08b` | Qwen3.5 0.8B Q4_K_M | ~580 MB | 2 GB | newest small Qwen; smarter than the 0.5B |
+| `--model lfm25-vl-450m` | LFM2.5-VL 450M Q4_K_M | ~230 MB | **1 GB** | vision-language tiny model (Saathi uses the text backbone; no vision projector) |
 
-Anything outside those refuses cleanly: it says it has no vetted answer, offers the
-topics it does cover, and points at installing a real brain — instead of padding the
-reply with placeholder prose. Multi-turn follow-ups work too (*“add tests”*,
-*“in JavaScript”*, *“shorter”*, *“more detail”*).
+In the app: **🧠 Models** (opened from Settings) detects your RAM and marks
+the best fit ("✓ recommended for this device"; larger models are labelled
+"for higher-RAM devices"), downloads with one tap, and can also **upload
+your own `.gguf`** file — uploaded models appear in the list ready to use.
+The pill at the top-right shows the current model, or **Choose model** when
+none is downloaded; tapping it opens the Models section.
 
-**Speed** is measured, not simulated: answers are composed in ~1–2 ms, cached after the
-first hit, and streamed in multi-word chunks with no artificial pacing
-(`ARGON_DEMO_PACE=0.02` reintroduces a per-chunk delay if you want a demo). The Benchmark
-tab reports that measured latency plus an **18-check accuracy battery** — arithmetic,
-units, fact lookup, code recipes, knowledge entries, a decision question, four traceback
-triage checks, a comparison, a coaching answer and one honesty check — currently
-**18/18** with no weights installed. The same battery, with a pass row per check, is in
-**⚙️ Settings → Benchmark**.
+```bash
+python3 download_models.py                 # phone model (auto-resumes)
+python3 download_models.py --ram-mb 2048   # best fit for 2 GB
+python3 download_models.py --list          # catalog + installed state
+python3 download_models.py --mirror https://hf-mirror.com   # if huggingface.co is blocked
+```
+You can also download/select models from the in-app **🧠 Models** panel.
+Downloads go to `models/` (git-ignored), resume via `.part` files, and are
+renamed atomically — an interrupted download never corrupts the model file.
 
-`python selftest.py` re-runs all of it (battery, every recipe in a temp dir, follow-up
-handling, cold/warm latency) and exits non-zero on any failure.
+You also need the **`llama-server`** binary from
+[llama.cpp](https://github.com/ggml-org/llama.cpp): put it in `PATH`, in
+`./bin/`, or set `ARGON_LLAMA_BIN`. `setup_phone.sh` tries Termux's package
+and prints build instructions. **Without it, the chatbot still runs** in
+instant mode (below).
 
-- Honest labelling: the top bar shows a `🧪 Demo Brain` chip and the composer shows a banner.
-- Installs seamlessly: drop any GGUF into `models/` (or use **Models** in the sidebar /
-  `python download_models.py --recommended`) and the real engine takes over on the next message.
-- Turn it off entirely: `ARGON_DEMO_BRAIN=0 python app.py`.
+## How it stays fast on 1 GB RAM
 
-## Code IDE + agent
+- **Python server ≈ 20 MB RAM** — stdlib only, no frameworks, no Pillow.
+- **Reflex-first routing:** greetings/smalltalk, pure math (`17*24+9`,
+  `15% of 240`), simple facts (capitals…) and false-premise corrections are
+  answered **without booting llama-server at all**. (The old app cold-booted
+  a 4B model just to answer "hello" — ~51 s TTFT.)
+- **Anti-sycophancy:** *"nepal is richest country in world yes"* and
+  *"…poorest…"* both get a factual **"No"** with the measure-dependent facts
+  (US by nominal GDP; Luxembourg/Singapore/Qatar per capita), via a
+  deterministic premise check — plus a system prompt that forbids agreeing
+  with false premises. Model replies are **never cached**, so a wrong answer
+  can't be replayed forever as a "fact".
+- **Phone-sized inference:** one llama-server slot, 1024-token context,
+  q8_0 KV cache, ≤4 threads, last-4-turns history truncated to 800 chars,
+  256-token replies. The server boots lazily on the first real question and
+  stays loaded (no swap-per-message).
+- **Honest fallbacks:** with no model downloaded the bot says so and points
+  at the download button instead of faking answers.
 
-The IDE is a browser VS Code: file explorer, tabbed editor with line numbers, run
-button, live HTML preview, and a full terminal.
+## Layout: sidebar, sections, usage
 
-The right-hand **agent** pane is modelled on agentic editors like Antigravity, with
-three explicit modes:
+A **left sidebar** (permanent on desktop, drawer via ☰ on phones) holds:
 
-| Mode | Behaviour |
+- **＋ New chat**, a small 🔍 search icon (opens a see-through popup in the
+  middle of the screen; type to filter the history behind it, Enter opens
+  the first match), and the **history list** (below),
+- pinned at the bottom: a collapsible **📊 Device info & usage** section
+  (tap the header to open it downward over the RAM/storage/model rows; the
+  open/closed choice is remembered) — server RAM (app RSS),
+  **real device RAM** (used / total, with bar; from `/proc/meminfo` on
+  Linux/Android, `GlobalMemoryStatusEx` on Windows, `vm_stat` on macOS),
+  **real device storage** (ROM/SSD used / total for the disk this app lives
+  on, with bar), active model, chat counts, uptime — plus a PocketPal-style
+  drawer nav (Chat, Pals, Models, Benchmark, Settings, Saathi Pal Plus,
+  App Info) above the history groups. Personal Intelligence is embedded
+  in Settings too (and its URL works directly). Settings
+  additionally breaks down this app's own footprint on storage (models
+  folder, chat database, knowledge packs).
+- **Floating dialogs**: browser `alert`/`confirm`/`prompt` are replaced by
+  one centered floating dialog — Yes/No (red Yes for destructive actions
+  like delete) for confirmations, a text field for rename, Esc/backdrop
+  counts as No. Toasts (bottom) stay as-is for quick feedback.
+- **SVG icon set**: every icon in the app — drawer (Chat, Pals, Models,
+  Benchmark, Settings, Plus, App Info), header (menu, new chat, more),
+  composer (+, Think, mic, hands-free voice, send/stop), page headings,
+  chat/message menus, model cards — is a clean stroke SVG drawn in
+  `currentColor`. No emoji icons anywhere.
+- **Random welcome suggestions**: every new chat's "Offline AI chat"
+  welcome shows 5 suggestion chips picked at random from a 20-prompt
+  pool (Hello, 17*24+9, Capital of Nepal?, photosynthesis, remember
+  that I am learning Python, time now, jokes, Nepal/Gandaki facts,
+  formulas, translations, a haiku...) — different every time, instead
+  of the same fixed five. A pal's own suggested prompts are shuffled
+  too, and pal chats with no greeting/prompts stay blank.
+- **Sidebar "All chats" section**: the drawer ends with an **All chats**
+  section — the **＋ New chat** button sits at the top of the chat list
+  with an inline **Search chats** field right under it (filters the list
+  live as you type, Enter opens the first match, Esc clears). The old
+  search overlay popup is gone.
+- **Settings page** (PocketPal-style grouped cards): Model Initialization
+  (device selection, context size, advanced/reload), Memory (`--mlock`,
+  `--no-mmap`, `--repack` toggles applied at next model launch), Model
+  Loading (auto-offload on background, auto-navigate to chat on download),
+  App (language, text-to-speech, voice input, spoken language, hands-free
+  voice), Speech recognition (browser engine — nothing to download),
+  Internet Search (browser commands, no key), API Settings (Hugging Face
+  token for gated downloads, kept on-device), Local API server (serve the
+  loaded model via OpenAI-compatible `/v1/chat/completions` + `/v1/models`,
+  optional loopback-only and bearer-key gates), Export Options (all chats
+  as one JSON backup), plus the Device & usage breakdown, plus links to
+  **App Info** and **Benchmark**.
+- **App Info page** (`/info`): app name/version (tap to copy), model
+  engine + loaded model, knowledge-pack size, Support-the-Project
+  links (GitHub star / issues), Tour (replay the welcome), and
+  open-source notices (llama.cpp MIT, model licenses).
+- **Pals page + sheets** (`/pals`, from Settings or the **Pal:** button
+  above the chat box): PocketPal-style personas — name, personality
+  (system prompt), greeting message, suggested prompts (shown as chat
+  chips), colour, and **talents** (HTML preview rendered in a sandboxed
+  frame, math/date-time instant answers, web-search links, and reading a
+  web page by URL — fetched on-device, private/loopback addresses
+  blocked). A built-in **Pip** pal is seeded on first run; “No Pal” is
+  plain Saathi Pal. The active pal rides along with every chat message.
+- **Generation Settings sheet** (per pal, or global from Settings):
+  PocketPal-style sampler controls — N Predict (Unlimited/Custom),
+  include-thinking, temperature, top-k/p, min-p, XTC, typical-p, repeat/
+  frequency/presence penalties, mirostat, seed — mapped onto the
+  llama-server request; plus a global Jinja toggle (applies at next
+  model load). Reset menu: Global Defaults (the values in effect before
+  Pals existed), System Defaults (PocketPal factory values), or Clear
+  Pal Settings (back to inheriting the global ones).
+- **Chat header + input bar (PocketPal-style)**: the header shows the chat
+  title with the active model under it, a compose button (new chat), and a
+  ⋮ menu — Generation settings, Model › (switch model), Duplicate chat
+  history, Rename, Delete, Export/Import › (this chat, all chats, or
+  import a Saathi Pal export JSON). The input bar holds ＋ (choose model),
+  send, the **Pal:** picker (a tabbed Pals/Models sheet; new pals are
+  created from the Pals page), a **Think**
+  toggle (reasoning shown in a collapsible “Thinking” box and kept in
+  context, or stripped), mic, and a hands-free voice toggle.
+- **Models page (PocketPal-style)**: Ready to Use / Available to Download
+  sections with cards (▲ Offload / Use / ⬇ Download, ⚙ generation
+  settings, 🗑 delete or ✕ hide, ⇅ details), a filter menu (Hugging Face
+  Models, Downloaded Models, Group by Model Type, Reset Models List) and a
+  ＋ FAB (upload .gguf, browse Hugging Face, download the recommended one).
+- **Benchmark page** (`/benchmark`): device info (cores, RAM, storage,
+  browser/OS) and a one-click test that runs a short generation on the
+  chosen model and records prompt-processing tok/s, token-generation
+  tok/s, total time and app memory (RSS) — saved on-device, newest
+  first, clearable. Advanced Settings sizes the prompt (PP tokens), caps
+  generation (TG tokens) and repeats the run (Rep); result cards show the
+  benchmark/model config and peak memory like PocketPal's.
+- **Saathi Pal Plus page** (`/plus`, from the drawer): PocketPal-style
+  support page — hero image, Hands-free voice / Local API server rows
+  (✓ Ready, live on/off status, tap to open Settings), optional support
+  amounts with a Get Plus CTA, Restore, and Open source. Everything is
+  already unlocked free; the amounts are an optional way to support the
+  project.
+
+Every section is a **real URL**, like a normal website — clicking navigates,
+refreshing keeps you there, and the browser back button works:
+
+| URL | Section |
 |---|---|
-| 🤖 **Auto** | Plans, edits and runs, then shows the plan and every diff. |
-| ⚡ **Turbo** | Applies immediately with minimal narration. |
-| 🔍 **Request review** | Stages the change, shows the unified diff, and writes nothing until you press **Apply**. |
+| `/` (home) and `/chat` | 💬 Chat |
+| `/chat/<id>` | a specific conversation (sidebar chat links point here) |
+| `/personal` | 👤 Personal Intelligence |
+| `/models` | 🧠 Models |
+| `/settings` | ⚙️ Settings |
+| `/info` | ℹ️ App Info (from Settings) |
+| `/benchmark` | 📊 Benchmark (from Settings) |
+| `/pals` | 👥 Pals (from Settings / chat Pal button) |
 
-It performs **real file operations** (`code_agent.py`), not vibes: create a file from
-the recipe library or a typed scaffold, write a unittest file covering the module's
-functions, insert missing docstrings, normalise formatting (CRLF, trailing whitespace,
-tabs, blank-line runs), run the file, explain its structure, or run static review
-findings — bare `except:`, mutable default arguments, over-long lines, TODO markers,
-`eval`/`os.system` usage. Every edit comes with a diff and can be undone from the
-transcript (**↩ Undo this run**) or reverted server-side.
+Section switches are **in-place** (History API): the URL changes and the
+section swaps instantly — the page does not reload and the sidebar
+history is not refetched (it loads once at startup; sending only bumps
+the cached entry). Refreshing still works because the server serves
+each URL, and back/forward navigate without reloading.
 
-Because no model weights are installed, the agent is explicit about what it is: a
-planner over parsers and templates. It will not invent an implementation — the test
-file it writes has TODO bodies for the assertions, and the review lists only what the
-static checks actually found.
+## Chat history
 
-## UI & UX
+Conversations are saved **on the device** in `chat_history.db` (SQLite,
+ignored by git; override with `ARGON_HISTORY_DB`). The sidebar lists chats
+grouped by date — **Pinned**, **Today**, **Yesterday**, **Previous 7 days**,
+**Older** — title auto-set from your first message; tap one to reopen it
+exactly as it was, use its ⋮ menu to pin/rename/copy/mark read/delete, or
+**＋ New chat** to start fresh. The history list has a slim scrollbar.
+The browser remembers your last open chat. Continuing a conversation
+sends its last 4 exchanges to the model as context (truncated, phone-RAM
+friendly). API: `GET/POST /api/chats`, `GET/DELETE /api/chats/<id>`,
+`DELETE /api/chats` (clear all); `/api/chat` and `/api/chat/stream`
+accept an optional `chat_id`.
 
-- **Tools live in a collapsible drawer inside the sidebar**, between the chat search and
-  the recent chats: ⌨️ Code IDE · 🎨 Gallery · 🎬 Video studio, with the open tool
-  highlighted. The drawer remembers whether you left it open. Chat, Security, the image
-  editor and the benchmark are not tool entries any more — chat is the default view, the
-  editor opens from the Gallery, and Security + Benchmark live in **⚙️ Settings**.
-- **Sidebar** keeps the conversation side: brand row → **＋ New chat** → chat search →
-  **Tools drawer** → **Recent chats** → archived → **⚙️ Settings / 🧠 Models** pinned at the
-  bottom above the storage readout.
-- **⚙️ Settings** has four panes: **Benchmark** (cards, all 18 checks, re-run, plus a link to
-  the full benchmark view), **Engine**, **Security** (device audit, offline CVE vault, SAST
-  scanner with auto-patch — the panel widens for it) and **Workspace**.
-- **Touch sizing, always on**: the sidebar is sized for fingers everywhere, not just on
-  phones — New chat 46 px tall, search 44 px, history rows 48 px with 34 px share/archive/
-  delete buttons that stay visible, Archived toggle 42 px, Settings/Models 46 px side by
-  side, engine strip 96 px, header buttons 40 px. A `(pointer: coarse)` pass additionally
-  grows icon buttons to 42 px, chips to 40 px, the send button to 48 px and sets form fonts
-  to 16 px so iOS does not zoom on focus. Tap highlight is removed and
-  `touch-action: manipulation` kills the 300 ms double-tap delay.
-- Tapping any row in the sidebar opens that conversation and keeps it highlighted, even
-  when the chat is still empty.
-- **Every screen has its own URL** and is deep-linkable, with back/forward working:
-  `/chat`, `/ide`, `/gallery`, `/editor`, `/video`, `/benchmark`, `/sandbox`,
-  `/settings?tab=benchmark|engine|security|workspace` and `/models`. The title follows the
-  screen (`ARGON-OMEGA · Code IDE`), switching a screen pushes a history entry, and the
-  server answers those paths with the same single-file app (unknown paths still 404).
-- **A conversation has its own URL too**: opening a chat — from the list, after searching,
-  or from Archived — lands on `/chat#chat-<id>`, so a reload (or a shared link) re-opens
-  that exact chat. Searching the chat list only filters while you type and never rewrites
-  the URL; picking a result is what moves you to `/chat`.
-- **Top bar is minimal**: brand, demo chip and the offline toggle only — Models and Settings
-  are not up there any more.
-- **The ✦ logo starts a new chat**: the brand pill in the top bar (next to the demo chip) and
-  the sidebar's ＋ New chat button both clear the conversation, show the welcome screen and
-  land on `/chat` — even when you are already reading a chat.
-- **The rail never scrolls itself**: the chat list owns the scrolling, every inner scroller
-  is contained (no scroll chaining out to the rail or the page), all `focus()` calls use
-  `preventScroll` so focusing the composer can never slide the brand/New chat row out of
-  view, and re-rendering the list (New chat, search, archive toggle) resets the rail to the
-  top defensively for short windows.
-- **Search chats sits between Tools and Recent chats**, where you look for it: it shows as a
-  compact row, expands into a text field on tap (Esc clears and folds it back), filters while
-  you type, and never rewrites the URL.
-- **Phone and desktop are one code path**: below 820px the rail is a drawer opened by ☰ with
-  a scrim and a locked body; at 820px and up it is a permanent panel. A layout watchdog
-  re-applies the right state whenever the width changes — rotate, fold/unfold, split-screen
-  or a resized desktop window — so a phone can never inherit the desktop `width:0` rail and a
-  desktop can never inherit the drawer transform. Dynamic viewport units (`100dvh`) plus
-  `env(safe-area-inset-*)` keep it usable on notched phones and inside mobile browsers'
-  collapsing toolbars, `.main`/`.tab-view` can shrink instead of overflowing, and 16px inputs
-  on touch devices stop iOS from zooming the page. Extra breakpoints cover short landscape
-  phones (≤500px tall), very narrow covers (≤380px) and 821–1100px tablets/laptops.
-- **Settings is one vertical stack**: the four sections are a compact horizontal chip strip
-  across the top (Benchmark · Engine · Security · Workspace), and everything under it runs
-  full-width down the page — benchmark cards one per row, buttons stacked, then the check
-  list; Security's three lab panels stack too. The Models window follows the same idea, with
-  each model's status pill and button dropping below its name.
-- **The bottom row never moves**: the chat list is the only thing that scrolls inside the
-  rail, so the Settings/Models buttons and the offline note stay pinned at the bottom
-  whatever the chat count, filter or tools-drawer state (very short windows fall back to
-  scrolling the rail so nothing gets clipped).
-- **Sidebar bottom is two icon buttons** (⚙️ Settings, 🧠 Models) with tooltips/aria-labels,
-  and the SSD ROM / engine readout block is gone from the sidebar (engine + storage facts
-  live in Settings → Engine / Workspace).
-- Type scale is one notch smaller (`html { font-size: 15px }`).
-- **Compact scale**: 248 px sidebar, 46 px top bar, 42 px New chat, 44 px history rows,
-  40 px tool rows, 760 px chat column/composer and a 780 px Settings panel (940 px for the
-  security lab) — denser without dropping below comfortable touch targets.
-- **⚙️ Settings** (sidebar, top bar, or `Ctrl+,`): **Benchmark** (accuracy cards, latency,
-  all 18 checks with pass/fail rows and a re-run button), **Engine** (active brain, topics,
-  recipes, memory facts, measured latency) and **Workspace** (ROM database path and size,
-  rows, free disk, storage guard, harvester state).
-- **Sandbox** is no longer a top-level tool: it opens from the IDE's terminal header,
-  since the IDE terminal already covers day-to-day execution.
+## Personal Intelligence 👤
 
+For what the bot knows about you — stored only in the same on-device
+database. Available as its own page (`/personal`) **and embedded right
+inside Settings** (both copies stay in sync, same API):
 
-- **Composer**: auto-growing input, image / terminal / quantum toggles, thinking-level
-  selector, live character count, `Enter` send · `Shift+Enter` newline.
-- **Chat**: streamed replies with a stop button, per-message Copy / Regenerate / Branch /
-  Delete, code cards with Copy + Re-run, scroll-to-bottom button, toast notifications.
-- **Sidebar**: chat search, live SSD-ROM/engine telemetry, model manager entry point.
-- **Keyboard**: `Ctrl/Cmd+K` focus composer · `Ctrl/Cmd+B` toggle sidebar ·
-  `Ctrl+Shift+O` new chat · `Esc` stop generation.
-- **Models panel**: per-model install state and one-click downloads (works with the
-  same `engine.ELITE_BRAINS` catalog the CLI uses).
-- **Texture & depth**: layered gradients, film grain, focus glows, and reduced-motion support.
+- **In Settings too:** the same profile + memories controls live inside
+  the Settings page — save your name/about, add or delete facts, or
+  forget everything, without leaving Settings.
+- **Profile:** your name + a free-text "about you", editable in the section.
+- **Memories:** add/delete remembered facts there, or just say in chat:
+  `remember that I …`, `my name is …`, `what do you remember?`,
+  `forget that …`, `forget everything`. Greetings answer with your name,
+  and the facts are injected into the model prompt as private context.
+- API: `GET /api/personal`, `POST /api/personal/profile`,
+  `POST /api/personal/memories`, `DELETE /api/personal/memories/<id>`,
+  `POST /api/personal/clear`.
 
-### Platform / host notes
+## Voice, commands & message actions 🎤
 
-- `POST` requests are protected by a same-origin guard. Loopback hosts, `*.e2b.app`
-  preview domains and anything listed in `ARGON_ALLOWED_HOSTS` are accepted; the
-  `Origin` header must match the request host. Set `ARGON_ALLOW_ANY_HOST=1` only on a
-  trusted private network.
+- **Voice input:** 🎤 button in the composer (browser speech recognition —
+  zero download; Chrome/Edge on Android works best).
+- **Voice output:** 🔊 Read aloud on every reply, plus an *auto-speak* toggle in
+  Settings (browser speech synthesis). Buddy's PC voice models
+  (Vosk/Whisper/Piper) are separate downloads not bundled in its repo; the
+  browser's built-in voices give the same feature on a 1 GB phone. Buddy's
+  stdlib `voice.py` (WAV helpers) and `language.py` (EN/Nepali detection)
+  are in the repo for future server-side use.
+- **Buddy commands** (`buddy_commands.py`, ported from
+  `loginsilent1/buddy`): `open youtube`, `play lofi on youtube`,
+  `search …`, `maps pokhara`, `wikipedia everest`, `flip a coin`,
+  `roll 3 dice`, `joke`, `quote`, `password 20`, `time in kathmandu`,
+  `what time is it` — answered instantly, and links are tappable.
+- **Message actions** — borderless icon buttons under every message, tinted
+  to blend into the bubble background (they brighten on hover/tap).
+  On Saathi's replies: ⧉ Copy · 🔊 Read aloud · live speed stats
+  (ms/token · tokens/sec · TTFT ms — shown for model replies, TTFT for
+  instant ones; saved with the message) stay on screen, then ⋯; the menu
+  holds ↻ Regenerate › (expands to pick the model to redo with — the prompt
+  is not duplicated) · ⚑ Report content (flags the reply on this device) ·
+  ⎇ Branch chat · 🗑 Delete.
+  On your own messages: just ⧉ Copy · ✏️ Edit prompt (rewrites the prompt,
+  drops later turns, and resends) — same minimal row style as replies.
+  Typing-box
+  icons (mic, send) match the composer background — no colors anywhere.
+- **Sidebar chat ⋮ menu** on every history row: 📌 Pin/Unpin · ✏️ Rename ·
+  ⧉ Copy chat · ✉️/👁 Mark as unread/read · 🗑 Delete. Pinned chats stay on
+  top; opening a chat marks it read (unread shows a blue dot).
+- **Sidebar slider:** the ☰ button in the header opens/closes the sidebar
+  on desktop too (your choice is remembered), not just the mobile drawer.
+
+## Offline knowledge base 📚 (from Buddy)
+
+Copied from [`loginsilent1/buddy`](https://github.com/loginsilent1/buddy)
+and answered instantly — no model boot, no internet:
+
+- **Countries** (~200): capital, currency, population, area, calling code,
+  languages, border count — try `capital of japan`, `population of france`.
+- **Nepal**: 7 provinces with headquarters, all 77 districts, district →
+  province lookups — `which province is chitwan in`, `districts in gandaki`.
+- **Cities** (34k): `where is pokhara`, `population of pokhara`.
+- **Units**: metric/imperial/data/time — including Nepali `ropani`, `aana`,
+  `kattha`, `bigha`, `dharni` — `convert 72 fahrenheit to celsius`,
+  `1 ropani to sqm`.
+- **Nepali phrases**: `how do you say hello in nepali`, `what does namaste mean`.
+- **Formulas & constants**: `formula for area of a circle`, `value of pi`.
+- **Nepali dates** (`nepali_date.py`, BS 2000–2090 table): `what is the
+  nepali date today`, `2026-12-27 in nepali date`, `days until nepali new year`.
+
+The data lives in `kbdata/*.json.gz` (36,126 facts, ~525 KB; sources:
+mledoze/countries ODbL, World Bank population, exact unit factors, Nepal's
+official province/district list — see `kbdata/index.json`) and is loaded
+lazily, only when a matching question is asked. Anything outside these
+topics still falls through to the downloaded model. Buddy's Android app,
+voice/PC-control features were intentionally **not** copied — this lite
+project stays chatbot-only and phone-RAM sized. The sidebar logo
+(`/assets/buddy-logo-*.png`) also comes from Buddy.
+
+## QA
+
+```bash
+python3 -m unittest test_chatbot -v    # routing, premise, catalog, downloader, HTTP+RAM smoke
+```
+Tests patch the llama boot to *fail if attempted* for instant prompts, verify
+the premise corrections, exercise resumable download against a local HTTP
+server, and launch the real server to check the API + its memory footprint.
+
+## Files (that's all of them)
+
+| File | Purpose |
+|---|---|
+| `app.py` | chatbot server + mobile web UI (stdlib only) |
+| `kbdata/` | offline knowledge packs from Buddy (~525 KB gzipped) |
+| `nepali_date.py` | Bikram Sambat date conversion (from Buddy) |
+| `assets/` | Buddy logo (sidebar brand + favicon) |
+| `models_catalog.py` | tiny-model catalog, RAM-fit rules, RAM detection |
+| `buddy_commands.py` | Buddy-style web commands (open/search/dice/coin/…) |
+| `voice.py` / `language.py` | Buddy stdlib helpers (WAV handling, EN/NE detection) |
+| `download_models.py` | resumable model downloader (CLI + in-app) |
+| `setup_phone.sh` / `setup.sh` / `setup.bat` | one-shot phone/PC setup |
+| `start.sh` / `start.bat` | run the chatbot |
+| `test_chatbot.py` | QA test-suite |
+
+Config via env: `ARGON_PORT` (8080), `ARGON_HOST` (0.0.0.0), `ARGON_MODEL`,
+`ARGON_LLAMA_BIN`, `ARGON_MODELS_DIR`, `ARGON_CTX` (1024), and optional
+`ARGON_TOKEN` (if set, POSTs need header `X-Argon-Token` — recommended if
+you expose port 8080 beyond your own device).

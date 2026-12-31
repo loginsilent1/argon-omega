@@ -1,4 +1,4 @@
-# Only ignore multi-GB AI models (downloaded via download_models.ps1)
+# downloaded AI models (multi-hundred-MB / multi-GB) — fetch via download_models.py
 models/
 *.gguf
 *.part
@@ -7,5 +7,13 @@ models/
 # runtime artefacts
 __pycache__/
 *.pyc
-!__pycache__/*.cpython-313.pyc
+*.db
 demo_memory.json
+.recommended_model
+
+# Android build (APK is built by GitHub Actions)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk

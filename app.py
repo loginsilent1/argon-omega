@@ -1,6846 +1,6154 @@
-import base64
-import http.client
+#!/usr/bin/env python3
+"""Saathi Pal — a 100% offline local-AI chat for phones and PCs.
+
+Design targets (see README.md):
+  * runs on a 1 GB RAM phone (Termux/Android) and on any PC, same code;
+  * the Python server itself uses only the standard library (~20 MB RAM) —
+    model weights live in the llama.cpp engine — in-process (PocketPal-style,
+    via llama-cpp-python) when available, else a memory-mapped llama-server;
+  * greetings, pure math, simple facts and premise corrections are answered
+    instantly WITHOUT booting llama-server (the old app cold-booted a 4B
+    model just to say hello — TTFT ~51 s);
+  * false-premise questions ("nepal is richest country … yes") are corrected
+    deterministically instead of being agreed with by a 0.5B model;
+  * no model downloads are cached into a long-term "reflex" database, so a
+    wrong model answer can never be replayed forever.
+
+Run:  python3 app.py        (http://127.0.0.1:8080 — LAN access on 0.0.0.0)
+Env:  ARGON_PORT, ARGON_HOST, ARGON_MODEL, ARGON_LLAMA_BIN,
+      ARGON_MODELS_DIR, ARGON_CTX (default 1024), ARGON_TOKEN (optional)
+"""
+
+from __future__ import annotations
+
+import ast
+import atexit
+import datetime
+import gc
+import gzip
 import json
+import operator
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
-import sys
 import threading
 import time
+import unicodedata
+import urllib.error
 import urllib.parse
-import webbrowser
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from cognitive_core import clear_chat_history, line_by_line_fix_code, get_offline_mode, set_offline_mode
-from database import check_storage_safety, detect_drives, init_db, set_db_path
-from engine import (
-    answer_query,
-  cleanup_legacy_text_models,
-    ensure_llama_server,
-  get_elite_model_download_status,
-  ingest_into_100m_matrix,
-  init_code_vault,
-  init_token_matrix,
-    list_cartridges,
-    set_selected_language,
-    set_selected_mode,
-  start_elite_model_download,
-  stop_llama_server,
-    stream_query,
-  verify_elite_model_urls,
+from models_catalog import MODELS, detect_ram_mb, fits_ram, get_model, recommend
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR = os.environ.get("ARGON_MODELS_DIR") or os.path.join(BASE_DIR, "models")
+HOST = os.environ.get("ARGON_HOST", "0.0.0.0")
+try:
+    PORT = int(os.environ.get("ARGON_PORT", "8080"))
+except ValueError:
+    PORT = 8080
+CTX_SIZE = os.environ.get("ARGON_CTX", "1024")
+
+# Runtime settings edited from the Settings page (PocketPal-style cards).
+# ctx/mlock/mmap/repack apply to the next llama-server launch.
+SETTINGS = {
+    "ctx": int(CTX_SIZE) if str(CTX_SIZE).isdigit() else 1024,
+    "mlock": False,
+    "mmap": True,
+    "repack": False,
+    "serve_api": False,
+    "allow_network": False,
+    "api_key": "",
+    "gen": {},        # global generation defaults (filled below)
+}
+
+# --- Generation settings (PocketPal-style, per-pal overrides + global) ---
+# GEN_DEFAULTS mirrors the behaviour before Pals existed (temp 0.3,
+# max_tokens 256) so "No Pal" chats are unchanged. GEN_SYSTEM_DEFAULTS are
+# PocketPal's factory values, used by "Reset to System Defaults".
+GEN_DEFAULTS = {
+    "n_predict": 256, "include_thinking": True, "temperature": 0.3,
+    "top_k": 40, "top_p": 0.95, "min_p": 0.05,
+    "xtc_threshold": 0.1, "xtc_probability": 0.0, "typical_p": 1.0,
+    "penalty_last_n": 64, "penalty_repeat": 1.0, "penalty_freq": 0.0,
+    "penalty_present": 0.0, "mirostat": 0, "seed": -1, "jinja": False,
+}
+GEN_SYSTEM_DEFAULTS = dict(GEN_DEFAULTS, n_predict=0, temperature=0.7, jinja=True)
+SETTINGS["gen"] = dict(GEN_DEFAULTS)
+
+_GEN_INT = {"n_predict": (0, 8192), "top_k": (0, 200), "penalty_last_n": (0, 512),
+            "mirostat": (0, 2), "seed": (-1, 2147483647)}
+_GEN_FLOAT = {"temperature": (0.0, 2.0), "top_p": (0.0, 1.0), "min_p": (0.0, 1.0),
+              "xtc_threshold": (0.0, 1.0), "xtc_probability": (0.0, 1.0),
+              "typical_p": (0.0, 1.0), "penalty_repeat": (0.0, 2.0),
+              "penalty_freq": (-2.0, 2.0), "penalty_present": (-2.0, 2.0)}
+_GEN_BOOL = ("include_thinking", "jinja")
+
+
+def _clean_gen(base: dict, patch) -> dict:
+    """Merge `patch` over `base`, keeping only known keys, clamped."""
+    out = dict(base)
+    if not isinstance(patch, dict):
+        return out
+    for key, (lo, hi) in _GEN_INT.items():
+        if key in patch:
+            try:
+                out[key] = max(lo, min(hi, int(patch[key])))
+            except (TypeError, ValueError):
+                pass
+    for key, (lo, hi) in _GEN_FLOAT.items():
+        if key in patch:
+            try:
+                out[key] = max(lo, min(hi, float(patch[key])))
+            except (TypeError, ValueError):
+                pass
+    for key in _GEN_BOOL:
+        if key in patch:
+            out[key] = bool(patch[key])
+    return out
+
+
+TALENT_DEFAULTS = {"html_preview": False, "math": True, "datetime": True,
+                   "web_search": True, "read_page": True}
+PAL_COLORS = ("grey", "mono", "sky", "blue", "green", "pink", "orange", "wine")
+
+
+def _settings_view() -> dict:
+    """Public settings for the UI/status (never leaks the API key itself)."""
+    return {
+        "ctx": SETTINGS["ctx"],
+        "mlock": SETTINGS["mlock"],
+        "mmap": SETTINGS["mmap"],
+        "repack": SETTINGS["repack"],
+        "serve_api": SETTINGS["serve_api"],
+        "allow_network": SETTINGS["allow_network"],
+        "has_api_key": bool(SETTINGS["api_key"]),
+        "gen": dict(SETTINGS["gen"]),
+    }
+
+
+def _reload_llama() -> None:
+    """Stop the running llama-server so the next message relaunches it
+    with the current model + settings."""
+    global _loaded_file
+    with _llama_lock:
+        _stop_llama_locked()
+        _loaded_file = None
+TOKEN = os.environ.get("ARGON_TOKEN", "")
+LLAMA_URL = "http://127.0.0.1:8081/v1/chat/completions"
+LLAMA_HEALTH = "http://127.0.0.1:8081/health"
+BOOT_TIME = time.time()
+
+SYSTEM_PROMPT = (
+    "You are Saathi Pal, a friendly offline AI companion on a small phone. "
+    "Answer directly and concisely in plain language. "
+    "Verify the premise before agreeing: if the user's statement is false, "
+    "say so politely and correct it. Never agree with a claim just because "
+    "the user asserted it (for example a trailing 'yes'). If you are not "
+    "sure, say so instead of guessing."
 )
-from harvester import harvester, scan_import_folder
-from image_editor import apply_image_edit
-from image_engine import SSD_IMAGES_DIR, generate_image, generate_image_hybrid, get_flux_rom_status, get_image_model_vault, list_ssd_images
-from rom_vault import download_cve_datasets, search_cve_vault
-from sandbox import run_code_in_sandbox, run_safe_terminal_command
-from security_lab import audit_laptop_security, auto_patch_code, scan_code_vulnerabilities
-from setup_engine import download_llama_server
-from video_engine import VIDEOS_DIR, generate_video, get_video_studio_status, start_video_model_download
 
-HOST = "0.0.0.0"
-PORT = 8080
-BOOT_ID = str(time.time())
-TERMINAL_CWD = os.path.expanduser("~")
-# Deep-linkable screens — every tool, chat and settings has its own URL.
-SPA_ROUTES = {"/chat", "/ide", "/gallery", "/editor", "/video", "/benchmark", "/sandbox", "/settings", "/models"}
-LLAMA_UPDATE_STATUS = {"running": False, "message": "llama.cpp updater idle"}
-QUANTUM_MODE = {"enabled": True}
-init_code_vault()
-init_token_matrix()
+# ---------------------------------------------------------------- instant --
+_SMALLTALK = {
+    "hi": "Hello! How can I help you today?",
+    "hello": "Hello! I'm ready—what would you like to build or ask?",
+    "hey": "Hey! How can I assist you?",
+    "hello there": "Hello! I'm ready—what would you like to build or ask?",
+    "hi there": "Hello! How can I help you today?",
+    "hey there": "Hey! How can I assist you?",
+    "good morning": "Good morning! How can I help you today?",
+    "good afternoon": "Good afternoon! How can I help you today?",
+    "good evening": "Good evening! How can I help you today?",
+    "good night": "Good night! I'm here whenever you need me.",
+    "how are you": "I'm up and running locally — ready when you are. How can I help?",
+    "who are you": "I am Saathi Pal, your 100% offline AI companion running on this device.",
+    "what is your name": "I am Saathi Pal, your 100% offline AI companion running on this device.",
+    "what can you do": "I can chat offline, do math instantly, answer country and Nepal facts, unit conversions and Nepali dates from a built-in offline knowledge base, and — once you download a model — answer general questions and write code. Everything stays on this device.",
+    "help": "Ask any question, or try math like 17*24+9. Tap Models to download the phone-sized AI model (about 400 MB).",
+    "thanks": "You're welcome! Let me know if you need anything else.",
+    "thank you": "You're welcome! Happy to help.",
+    "thanks a lot": "You're welcome! Let me know if you need anything else.",
+    "bye": "Goodbye! I'm here whenever you need me.",
+    "goodbye": "Goodbye! I'm here whenever you need me.",
+}
+
+_FACTS = {
+    "capital of nepal": "The capital of Nepal is Kathmandu.",
+    "capital of india": "The capital of India is New Delhi.",
+    "capital of france": "The capital of France is Paris.",
+    "capital of japan": "The capital of Japan is Tokyo.",
+    "capital of china": "The capital of China is Beijing.",
+    "capital of australia": "The capital of Australia is Canberra.",
+    "capital of canada": "The capital of Canada is Ottawa.",
+    "capital of germany": "The capital of Germany is Berlin.",
+    "capital of the usa": "The capital of the USA is Washington, D.C.",
+    "capital of the united states": "The capital of the United States is Washington, D.C.",
+    "capital of the uk": "The capital of the UK is London.",
+    "capital of england": "The capital of England is London.",
+    "largest planet": "Jupiter is the largest planet in our solar system.",
+    "smallest planet": "Mercury is the smallest planet in our solar system.",
+    "largest ocean": "The Pacific Ocean is the largest ocean on Earth.",
+    "boiling point of water": "Water boils at 100 °C (212 °F) at sea-level pressure.",
+    "freezing point of water": "Water freezes at 0 °C (32 °F) at sea-level pressure.",
+    "speed of light": "Light travels at 299,792,458 m/s in a vacuum (about 300,000 km/s).",
+    "number of continents": "There are seven continents.",
+    "how many days in a year": "A year has 365 days (366 in a leap year).",
+    "days in a year": "A year has 365 days (366 in a leap year).",
+    "largest country": "By land area, the largest country is Russia.",
+}
+
+_RICHEST_FACT = (
+    "By nominal GDP, the largest economy is the United States. Per person "
+    "(GDP per capita), small high-income states such as Luxembourg, "
+    "Singapore and Qatar rank highest — so 'richest country' depends on "
+    "whether you mean total economy or income per person."
+)
+_POOREST_FACT = (
+    "By GDP per capita, the lowest-ranked countries are places such as "
+    "South Sudan, Burundi and the Central African Republic (the exact "
+    "order depends on the year and measure used)."
+)
 
 
-def _update_llama_server_background() -> None:
-  LLAMA_UPDATE_STATUS.update({"running": True, "message": "Downloading latest Windows AVX2 llama.cpp release..."})
-  try:
-    stop_llama_server()
-    download_llama_server(force=True)
-    LLAMA_UPDATE_STATUS.update({"running": False, "message": "llama.cpp update completed; the server will restart on the next request."})
-  except Exception as exc:
-    LLAMA_UPDATE_STATUS.update({"running": False, "message": f"llama.cpp update failed: {exc}"})
+def _norm_key(prompt: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", (prompt or "").lower())).strip()
 
-HTML_UI = r"""<!DOCTYPE html>
+
+def _premise_correction_reply(prompt: str) -> str | None:
+    """Correct leading richest/poorest-country assertions deterministically.
+
+    Small models are sycophantic with these ("Nepal is richest, yes" ->
+    "True.", and the opposite premise -> "Yes."). This runs before any model.
+    """
+    text = re.sub(r"\s+", " ", (prompt or "").strip().lower())
+    sup = r"(richest|richesht|wealthiest|poorest|poorrest)"
+    m = re.search(r"\b([a-z][a-z ]*?)\s+is\s+(?:the\s+)?" + sup + r"\b", text)
+    if m:
+        subject, superlative = m.group(1).strip(), m.group(2)
+    else:
+        m = re.search(r"\b(?:is|are)\s+([a-z][a-z ]*?)\s+(?:the\s+)?" + sup + r"\b", text)
+        if not m:
+            return None
+        subject, superlative = m.group(1).strip(), m.group(2)
+    filler = re.compile(r"^(?:please\s+)?(?:is|are|do|does|did|was|were|tell me|say|confirm|so|hey|yes|no|well|remember that|remember)[\s,]*")
+    while True:
+        stripped = filler.sub("", subject).strip()
+        if stripped == subject:
+            break
+        subject = stripped
+    kind = "richest" if superlative in ("richest", "richesht", "wealthiest") else "poorest"
+    fact = _RICHEST_FACT if kind == "richest" else _POOREST_FACT
+    if subject in ("what", "who", "which", "how", "where", "when") or not subject:
+        return f"It depends on the measure. {fact}"
+    display = subject.upper() if subject in ("usa", "uk", "uae") else subject.title()
+    nepal_note = " Nepal is a lower-middle-income country, so it is near neither extreme." if "nepal" in subject else ""
+    if kind == "richest":
+        if subject in ("united states", "usa", "america", "united states of america"):
+            return f"Yes — by nominal GDP. {fact}"
+        return f"No — {display} is not the richest country in the world. {fact}{nepal_note}"
+    if subject in ("south sudan", "burundi", "central african republic"):
+        return f"Yes — it is among the lowest by GDP per capita. {fact}"
+    return f"No — {display} is not the poorest country in the world. {fact}{nepal_note}"
+
+
+_SAFE_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod, ast.Pow: operator.pow,
+    ast.USub: operator.neg, ast.UAdd: operator.pos,
+}
+
+
+def _eval_math_node(node):
+    if isinstance(node, ast.Expression):
+        return _eval_math_node(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_OPS:
+        left, right = _eval_math_node(node.left), _eval_math_node(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("exponent too large")
+        return _SAFE_OPS[type(node.op)](left, right)
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_OPS:
+        return _SAFE_OPS[type(node.op)](_eval_math_node(node.operand))
+    raise ValueError("unsupported expression")
+
+
+def _fmt_num(value) -> str:
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return f"{value:.10g}"
+
+
+def solve_math(prompt: str) -> str | None:
+    text = (prompt or "").strip()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)", text, re.I)
+    if m:
+        return _fmt_num(float(m.group(1)) / 100 * float(m.group(2)))
+    clean = re.sub(r"^(what\s+is|calculate|solve|evaluate)\s+", "", text, flags=re.I).strip()
+    clean = clean.rstrip("?= ").strip()
+    if not clean or len(clean) > 200 or not re.fullmatch(r"[\d\s+\-*/%().^]+", clean):
+        return None
+    clean = clean.replace("^", "**").replace("×", "*").replace("÷", "/")
+    try:
+        return _fmt_num(_eval_math_node(ast.parse(clean, mode="eval")))
+    except Exception:
+        return None
+
+
+# ------------------------------------------------- offline knowledge base --
+# Facts copied from loginsilent1/buddy (its kbdata/*.json.gz packs and
+# nepali_date.py): ~36k facts about countries, Nepal's provinces/districts,
+# cities, units (incl. Nepali ropani/aana/dharni), Nepali phrases, formulas
+# and constants — ~525 KB on disk, loaded lazily, answered without a model.
+KB_DIR = os.path.join(BASE_DIR, "kbdata")
+try:
+    import nepali_date as _nepali_date
+except Exception:  # pragma: no cover - ships with the repo, stays optional
+    _nepali_date = None
+try:
+    import buddy_commands as _buddy_commands
+except Exception:  # pragma: no cover - ships with the repo, stays optional
+    _buddy_commands = None
+
+_KB_CACHE: dict[str, object] = {}
+_KB_MISSING: set[str] = set()
+_CITY_INDEX: dict[str, tuple[str, str, list]] | None = None
+_ISO_NAMES: dict[str, str] | None = None
+
+
+def _kb_pack(name: str):
+    """Load a kbdata/*.json.gz pack lazily; None when absent/unreadable."""
+    if name in _KB_CACHE:
+        return _KB_CACHE[name]
+    if name in _KB_MISSING:
+        return None
+    try:
+        with gzip.open(os.path.join(KB_DIR, name + ".json.gz"),
+                       "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        _KB_MISSING.add(name)
+        return None
+    _KB_CACHE[name] = data
+    return data
+
+
+def _kb_facts_count() -> int:
+    try:
+        with open(os.path.join(KB_DIR, "index.json"), encoding="utf-8") as fh:
+            return int(json.load(fh).get("facts") or 0)
+    except Exception:
+        return 0
+
+
+def _kb_flat(s: str) -> str:
+    """Lowercased, accent-stripped text for forgiving name matching."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s or "")
+                   if not unicodedata.combining(c)).lower()
+
+
+def _kb_int(v) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+_COUNTRY_ALIASES = {
+    "america": "united states", "usa": "united states", "us": "united states",
+    "united states of america": "united states",
+    "uk": "united kingdom", "britain": "united kingdom",
+    "england": "united kingdom", "uae": "united arab emirates",
+    "holland": "netherlands",
+}
+
+
+def _kb_country(name: str):
+    """(display name, record) for a country name, else None."""
+    world = _kb_pack("world")
+    if not world:
+        return None
+    key = _kb_flat(re.sub(r"^the\s+", "", (name or "").strip()))
+    key = _COUNTRY_ALIASES.get(key, key)
+    for cand, rec in world.items():
+        if _kb_flat(cand) == key:
+            return cand, rec
+    return None
+
+
+def _kb_country_name(cc: str) -> str:
+    global _ISO_NAMES
+    if _ISO_NAMES is None:
+        _ISO_NAMES = {}
+        for cand, rec in (_kb_pack("world") or {}).items():
+            iso = str(rec.get("iso") or "").upper()
+            if iso:
+                _ISO_NAMES[iso] = cand
+    return _ISO_NAMES.get((cc or "").upper(), cc or "")
+
+
+def _kb_city(name: str):
+    """(country code, region, [city, population, lat, lon]) or None."""
+    global _CITY_INDEX
+    if _CITY_INDEX is None:
+        pack = _kb_pack("cities")
+        if not pack:
+            return None
+        idx: dict[str, tuple[str, str, list]] = {}
+        for region_key, entries in pack.items():
+            cc, _, region = region_key.partition("|")
+            for entry in entries or []:
+                idx.setdefault(_kb_flat(str(entry[0])), (cc, region, entry))
+        _CITY_INDEX = idx
+    return _CITY_INDEX.get(_kb_flat((name or "").strip()))
+
+
+def _kb_date(t: str) -> str | None:
+    """Nepali (BS) date questions — today, AD<->BS conversion, fiscal year."""
+    nd = _nepali_date
+    if nd is None:
+        return None
+    today = datetime.date.today()
+    nepali_hint = bool(re.search(r"(nepali|nepalee|bikram|\bbs\b|miti)", t))
+    date_word = bool(re.search(r"\b(date|miti|today|aaja|new year)\b", t))
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m and re.search(r"(english|gregorian|\bad\b)", t):
+        bs = nd.parse_bs(m.group(0))
+        ad = nd.bs_to_ad(*bs)
+        return f"{nd.format_bs(bs)} BS is {ad.strftime('%d %B %Y')} AD."
+    if m and nepali_hint:
+        ad = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return f"{ad.strftime('%d %B %Y')} AD is {nd.format_bs(nd.ad_to_bs(ad))} BS."
+    if "fiscal year" in t and (nepali_hint or "nepal" in t):
+        fy = nd.fiscal_year(today)
+        return (f"Nepal's current fiscal year is {fy[0]}/{str(fy[1])[2:]} BS "
+                f"(runs Shrawan to Ashadh).")
+    if re.search(r"days until.*new year", t) and nepali_hint:
+        y, _, _ = nd.today_bs(today)
+        nxt = nd.bs_to_ad(y + 1, 1, 1)
+        return (f"Nepali New Year ({y + 1} BS) is in {nd.days_until(nxt, today)} days "
+                f"— {nxt.strftime('%d %B %Y')} AD.")
+    if nepali_hint and date_word:
+        bs = nd.format_bs(nd.today_bs(today))
+        return f"Today's Nepali date is {bs} BS ({today.strftime('%d %B %Y')} AD)."
+    if re.search(r"what (is )?(the )?(day|date)|today'?s date|date today|day is it", t):
+        return (nd.describe(today)
+                + f" In Nepali: {nd.format_bs(nd.today_bs(today))} BS.")
+    return None
+
+
+_UNIT_ALIASES = {
+    "kilometer": "km", "kilometers": "km", "kilometre": "km", "kilometres": "km",
+    "meter": "m", "meters": "m", "metre": "m", "metres": "m",
+    "centimeter": "cm", "centimeters": "cm", "centimetre": "cm", "centimetres": "cm",
+    "millimeter": "mm", "millimeters": "mm", "millimetre": "mm", "millimetres": "mm",
+    "kilogram": "kg", "kilograms": "kg", "gram": "g", "grams": "g",
+    "inch": "in", "inches": "in", "feet": "ft", "foot": "ft",
+    "second": "s", "seconds": "s", "sec": "s", "secs": "s",
+    "fahrenheit": "f", "celsius": "c", "kelvin": "k",
+}
+
+
+def _kb_unit_key(u: str) -> str:
+    u = re.sub(r"^(degrees?|°)\s*", "", (u or "").strip()).strip("°").strip()
+    return _UNIT_ALIASES.get(u, u)
+
+
+def _unit_label(key: str, raw: str) -> str:
+    return f"°{key.upper()}" if key in ("c", "f") else raw
+
+
+def _kb_convert(t: str) -> str | None:
+    """'convert 72 fahrenheit to celsius', '5 km to miles', '1 ropani to sqm'."""
+    m = re.match(r"^(?:convert\s+)?(-?\d+(?:\.\d+)?)\s*([a-z°/ ]+?)\s+"
+                 r"(?:to|in)\s+([a-z°/ ]+?)\s*$", t.rstrip("?"))
+    if not m:
+        return None
+    n = float(m.group(1))
+    a_raw, b_raw = m.group(2).strip(), m.group(3).strip()
+    a, b = _kb_unit_key(a_raw), _kb_unit_key(b_raw)
+    if a == b:
+        return None
+    temp = {"c", "f", "k"}
+    if a in temp or b in temp:
+        if a not in temp or b not in temp:
+            return None
+
+        def _to_c(v, u):
+            return v if u == "c" else (v - 32) * 5 / 9 if u == "f" else v - 273.15
+
+        def _from_c(v, u):
+            return v if u == "c" else v * 9 / 5 + 32 if u == "f" else v + 273.15
+
+        val = round(_from_c(_to_c(n, a), b), 2)
+        return (f"{_fmt_num(n)} {_unit_label(a, a_raw)} is {_fmt_num(val)} "
+                f"{_unit_label(b, b_raw)}.")
+    for table in (_kb_pack("units") or {}).values():
+        if isinstance(table, dict) and a in table and b in table:
+            val = float(f"{n * float(table[a]) / float(table[b]):.6g}")
+            return f"{_fmt_num(n)} {a_raw} is {_fmt_num(val)} {b_raw}."
+    return None
+
+
+def _kb_phrase(t: str) -> str | None:
+    """English <-> Nepali phrasebook questions."""
+    phrases = _kb_pack("phrases")
+    if not phrases:
+        return None
+    en_to_ne = phrases.get("en_to_ne") or {}
+    m = re.search(r"how do (?:i|you) say (.+?)(?:\s+in nepali)?\s*$", t.rstrip("?"))
+    if m:
+        hit = en_to_ne.get(m.group(1).strip().lower())
+        if hit:
+            return f"“{m.group(1).strip()}” in Nepali is {hit}."
+        return None
+    m = re.match(r"^(.+?)\s+in nepali\s*$", t)
+    if m:
+        hit = en_to_ne.get(m.group(1).strip().lower())
+        if hit:
+            return f"“{m.group(1).strip()}” in Nepali is {hit}."
+    m = re.search(r"what does (.+?) mean\s*$", t.rstrip("?"))
+    if m:
+        probe = m.group(1).strip().lower()
+        for ne, en in (phrases.get("ne_to_en") or {}).items():
+            if ne.lower().startswith(probe) or f"({probe})" in ne.lower():
+                return f"{ne} means “{en}”."
+    return None
+
+
+def _kb_math_fact(t: str) -> str | None:
+    """Formulas and named constants from the math pack."""
+    math = _kb_pack("math")
+    if not math:
+        return None
+    formulas = math.get("formulas") or {}
+    m = re.search(r"(?:formula|equation)\s+(?:for|of)\s+(.+?)\s*$", t.rstrip("?"))
+    if m:
+        topic = re.sub(r"^the\s+", "", m.group(1).strip().lower())
+        hit = formulas.get(topic)
+        if hit:
+            return f"The formula for {topic} is {hit}."
+        return None
+    constants = math.get("constants") or {}
+    aliases = {
+        "pi": "pi", "golden ratio": "golden ratio", "avogadro": "avogadro",
+        "gravity": "gravity (m/s²)", "speed of light": "speed of light (m/s)",
+        "light year": "light year (km)", "earth radius": "earth radius (km)",
+    }
+    m = re.match(r"^(?:what is|what's|value of|give me)\s+(?:the\s+)?"
+                 r"(?:value of\s+)?(.+?)(?:\s+value)?\s*$", t.rstrip("?"))
+    if m:
+        topic = m.group(1).strip().lower()
+        key = aliases.get(topic)
+        if key and key in constants:
+            label = "π (pi)" if key == "pi" else topic
+            return f"The value of {label} is {_fmt_num(float(constants[key]))}."
+    return None
+
+
+def _kb_nepal(t: str) -> str | None:
+    """Nepal provinces/districts/headquarters questions."""
+    pack = _kb_pack("nepal")
+    if not pack:
+        return None
+    provinces = pack.get("provinces") or {}
+
+    def prov_key(name: str):
+        key = _kb_flat(re.sub(r"\s+province$", "", (name or "").strip()))
+        for p in provinces:
+            if _kb_flat(p) == key:
+                return p
+        return None
+
+    m = re.search(r"how many provinces(?:\s+(?:in|does))\s+([a-z ]+?)\s*$", t)
+    if "how many provinces" in t and (not m or "nepal" in m.group(1)):
+        names = ", ".join(f"{p} (HQ: {provinces[p].get('headquarters', '?')})"
+                          for p in provinces)
+        return f"Nepal has {len(provinces)} provinces: {names}."
+    if "how many districts" in t and "nepal" in t:
+        n = (pack.get("counts") or {}).get("districts", 77)
+        return f"Nepal has {n} districts."
+    m = re.search(r"how many districts (?:in|are in|does)\s+([a-z ]+?)\s*$", t)
+    if m:
+        p = prov_key(m.group(1))
+        if p:
+            ds = provinces[p].get("districts") or []
+            return f"{p} Province has {len(ds)} districts."
+    m = re.search(r"(?:districts? (?:in|of)|list (?:the )?districts (?:in|of))\s+"
+                  r"([a-z ]+?)\s*$", t)
+    if m:
+        p = prov_key(m.group(1))
+        if p:
+            ds = provinces[p].get("districts") or []
+            return f"{p} Province has {len(ds)} districts: {', '.join(ds)}."
+    m = re.search(r"(?:which province is|what province is|in which province is|"
+                  r"province of)\s+(.+?)(?:\s+in)?\s*$", t)
+    if m:
+        name = re.sub(r"\s+district$", "", m.group(1).strip())
+        for d, p in (pack.get("districts") or {}).items():
+            if _kb_flat(d) == _kb_flat(name):
+                return f"{d} District is in {p} Province."
+        city = _kb_city(name)
+        if city:
+            _, region, entry = city
+            return f"{entry[0]} is in {region}."
+        return None
+    m = re.search(r"(?:headquarters|hq|capital)\s+of\s+(.+?)(?:\s+province)?\s*$", t)
+    if m:
+        p = prov_key(m.group(1))
+        if p:
+            return (f"The headquarters of {p} Province is "
+                    f"{provinces[p].get('headquarters', '?')}.")
+    return None
+
+
+def _kb_country_answer(t: str) -> str | None:
+    """Capital/currency/population/area/code/language/border/where/about."""
+    s = t.rstrip("?").strip()
+
+    def subj(group1: str) -> str:
+        return re.sub(r"\s+(please|tell me)$", "", group1.strip()).rstrip(" ?")
+
+    m = re.search(r"capital(?:\s+city)?\s+(?:of|in)\s+(.+)$", s)
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit:
+            return f"The capital of {hit[0]} is {hit[1].get('capital', '?')}."
+        return None
+    m = re.search(r"currenc(?:y|ies)\s+(?:of|in)\s+(.+)$", s)
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit:
+            return f"The currency of {hit[0]} is {hit[1].get('currency', '?')}."
+        return None
+    m = re.search(r"(?:what\s+)?languages?\s+(?:do they speak in|spoken in|of|in)\s+(.+)$", s)
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit:
+            return f"The main language(s) of {hit[0]}: {hit[1].get('languages', '?')}."
+        return None
+    m = (re.search(r"population\s+(?:of|in)\s+(.+)$", s)
+         or re.search(r"how many people\s+(?:live\s+)?(?:in\s+|are in\s+)?(.+)$", s))
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit and _kb_int(hit[1].get("population")):
+            return (f"The population of {hit[0]} is about "
+                    f"{_kb_int(hit[1].get('population')):,}.")
+        city = _kb_city(subj(m.group(1)))
+        if city:
+            return (f"The population of {city[2][0]} is about "
+                    f"{_kb_int(city[2][1]):,}.")
+        return None
+    m = (re.search(r"(?:area|size)\s+(?:of\s+)?(.+?)(?:\s+in\s+(?:sq|square)\s*\w+)?$", s)
+         or re.search(r"how big is\s+(.+)$", s))
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit and _kb_int(hit[1].get("area_km2")):
+            return (f"The area of {hit[0]} is "
+                    f"{_kb_int(hit[1].get('area_km2')):,} km².")
+        return None
+    m = re.search(r"(?:calling|phone|dialling|dialing)\s+code\s+(?:of|for|in)\s+(.+)$", s)
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit:
+            return f"The calling code of {hit[0]} is {hit[1].get('calling_code', '?')}."
+        return None
+    m = re.search(r"(?:which|what|how many)\s+countries\s+"
+                  r"(?:border|surround|are next to)\s+(.+)$", s)
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit:
+            n = _kb_int(hit[1].get("borders"))
+            if n == 0:
+                return f"{hit[0]} has no land neighbours — it is an island country."
+            return f"{hit[0]} shares land borders with {n} countries."
+        return None
+    m = re.search(r"where (?:is|are)\s+(.+?)(?:\s+located)?$", s)
+    if m:
+        name = subj(m.group(1))
+        city = _kb_city(name)
+        if city:
+            cc, region, entry = city
+            return (f"{entry[0]} is in {region}, {_kb_country_name(cc)} "
+                    f"(population about {_kb_int(entry[1]):,}; "
+                    f"coordinates {entry[2]}, {entry[3]}).")
+        hit = _kb_country(name)
+        if hit:
+            rec = hit[1]
+            return (f"{hit[0]} is in {rec.get('subregion', '')}, {rec.get('region', '')}. "
+                    f"Its capital is {rec.get('capital', '?')}.")
+        return None
+    m = re.search(r"(?:tell me about|what is|what's|info about|about)\s+(.+)$", s)
+    if m:
+        hit = _kb_country(subj(m.group(1)))
+        if hit:
+            rec = hit[1]
+            line = (f"{hit[0]} — capital {rec.get('capital', '?')}, population about "
+                    f"{_kb_int(rec.get('population')):,}, currency "
+                    f"{rec.get('currency', '?')}, languages {rec.get('languages', '?')}.")
+            if rec.get("landlocked"):
+                line += " It is a landlocked country."
+            return line
+    return None
+
+
+def _kb_reply(prompt: str, allow_datetime: bool = True,
+              allow_math: bool = True) -> str | None:
+    """Buddy knowledge-base answers, or None to fall through to the model."""
+    t = re.sub(r"\s+", " ", (prompt or "").strip().lower())
+    if not t:
+        return None
+    fns = []
+    if allow_datetime:
+        fns.append(_kb_date)
+    fns += [_kb_convert, _kb_phrase]
+    if allow_math:
+        fns.append(_kb_math_fact)
+    fns += [_kb_nepal, _kb_country_answer]
+    try:
+        for fn in fns:
+            hit = fn(t)
+            if hit:
+                return hit
+    except Exception:
+        return None
+    return None
+
+
+_READ_PAGE_RE = re.compile(r"(?:read|open|summarise|summarize|fetch|get)\s+"
+                           r"(https?://[^\s<>\"']+)", re.I)
+
+
+def _read_url_text(url: str) -> str:
+    """Fetch a public web page and return its visible text (truncated)."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Saathi Pal; offline-first chat)"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read(300_000)
+    text = raw.decode("utf-8", errors="replace")
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:6000]
+
+
+def _try_read_page(prompt: str) -> tuple[str, str] | None:
+    """"read https://…" — fetch the page on-device and quote its text."""
+    m = _READ_PAGE_RE.search(prompt or "")
+    if not m:
+        return None
+    url = m.group(1).rstrip(").,")
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    import ipaddress
+    blocked = host in ("localhost",) or host.endswith((".local", ".lan", ".home"))
+    if not blocked:
+        try:
+            ip = ipaddress.ip_address(host)
+            blocked = ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+        except ValueError:
+            blocked = False
+    if blocked:
+        return ("⚠ I can only read public web pages — local/private addresses "
+                "are blocked.", "Read web page")
+    try:
+        text = _read_url_text(url)
+    except Exception as exc:
+        return (f"⚠ Could not read that page ({exc}). Check the link and your "
+                "connection, then try again.", "Read web page")
+    if not text:
+        return ("⚠ That page had no readable text.", "Read web page")
+    return (f"🌐 {url}\n\n{text}", "Read web page")
+
+
+def _try_buddy_command(prompt: str) -> str | None:
+    """Buddy-style web commands (open/search/dice/joke/...), if matched."""
+    if _buddy_commands is None:
+        return None
+    try:
+        return _buddy_commands.try_command(prompt)
+    except Exception:
+        return None
+
+
+def instant_reply(prompt: str, talents: dict | None = None) -> tuple[str, str] | None:
+    """(reply, source) for prompts that need no GGUF at all, else None.
+
+    `talents` (active pal) can switch off the math / date-time / web-search /
+    read-page instant features; premise checks and smalltalk always run."""
+    clean = (prompt or "").strip()
+    if not clean:
+        return None
+    t = talents or TALENT_DEFAULTS
+    premise = _premise_correction_reply(clean)
+    if premise is not None:
+        return premise, "Premise check"
+    if t.get("read_page", True):
+        page = _try_read_page(clean)
+        if page is not None:
+            return page
+    if t.get("math", True):
+        math_res = solve_math(clean)
+        if math_res is not None:
+            return math_res, "Instant math"
+    key = _norm_key(clean)
+    if key in _SMALLTALK:
+        return _SMALLTALK[key], "Instant reply"
+    if t.get("web_search", True):
+        cmd = _try_buddy_command(clean)
+        if cmd is not None:
+            return cmd, "Buddy command"
+    kb = _kb_reply(clean, allow_datetime=bool(t.get("datetime", True)),
+                   allow_math=bool(t.get("math", True)))
+    if kb is not None:
+        return kb, "Offline knowledge base"
+    low = clean.lower()
+    for needle, answer in _FACTS.items():
+        if needle in low:
+            return answer, "Offline fact table"
+    return None
+
+
+def _clean_reply(text: str) -> str:
+    """Strip leading decorative garnish (a lone '✦') some models emit."""
+    s = (text or "").strip()
+    while s and s[0] in "✦✨⭐":
+        s = s[1:].lstrip()
+    return s.strip()
+
+
+# ------------------------------------------------------------- llama.cpp --
+_llama_proc: subprocess.Popen | None = None
+_loaded_file: str | None = None       # basename currently served by :8081
+_selected_file: str | None = None     # user-chosen basename (None = auto)
+_llama_lock = threading.Lock()
+_local_llama = None            # llama_cpp.Llama instance (in-process engine)
+_local_llama_key = None        # (basename, ctx, mmap) it was loaded with
+_local_llama_lock = threading.Lock()
+_local_gen_lock = threading.Lock()   # serialize in-process generation
+HISTORY: list[dict[str, str]] = []    # legacy no-chat-id context, kept tiny for phone RAM
+HISTORY_LOCK = threading.Lock()
+HISTORY_DB = os.environ.get("ARGON_HISTORY_DB") or os.path.join(BASE_DIR, "chat_history.db")
+
+
+# ----------------------------------------------------------- chat history --
+# Persistent conversations in a local SQLite file (stdlib, on-device only).
+# The DB is created lazily on first use and is git-ignored (*.db).
+
+def _history_conn() -> sqlite3.Connection:
+    parent = os.path.dirname(os.path.abspath(HISTORY_DB))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(HISTORY_DB, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(
+        "CREATE TABLE IF NOT EXISTS chats ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  title TEXT,"
+        "  pinned INTEGER NOT NULL DEFAULT 0,"
+        '  "read" INTEGER NOT NULL DEFAULT 1,'
+        "  created_at REAL NOT NULL,"
+        "  updated_at REAL NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS messages ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,"
+        "  role TEXT NOT NULL,"
+        "  content TEXT NOT NULL,"
+        "  source TEXT,"
+        "  reported INTEGER NOT NULL DEFAULT 0,"
+        "  stats TEXT,"
+        "  created_at REAL NOT NULL);"
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);"
+        "CREATE TABLE IF NOT EXISTS personal_profile ("
+        "  id INTEGER PRIMARY KEY CHECK(id=1), name TEXT, about TEXT,"
+        "  updated_at REAL NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS personal_memories ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,"
+        "  created_at REAL NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS pals ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
+        "  system_prompt TEXT DEFAULT '', greeting TEXT DEFAULT '',"
+        "  prompts TEXT DEFAULT '[]', color TEXT DEFAULT 'grey',"
+        "  talents TEXT DEFAULT '{}', gen TEXT,"
+        "  created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+    )
+    # seed one example pal on first run (PocketPal-style "Pip")
+    if conn.execute("SELECT COUNT(*) FROM pals").fetchone()[0] == 0:
+        now = time.time()
+        conn.execute(
+            "INSERT INTO pals (name, system_prompt, greeting, prompts, color,"
+            " talents, gen, created_at, updated_at) VALUES (?, ?, '', '[]',"
+            " 'blue', '{}', NULL, ?, ?)",
+            ("Pip",
+             "You are Pip, a concise assistant living on the user's phone."
+             " Keep replies short and practical.",
+             now, now))
+    # migrate pre-pin/read databases in place
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
+    if "pinned" not in cols:
+        conn.execute("ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+    if "read" not in cols:
+        conn.execute('ALTER TABLE chats ADD COLUMN "read" INTEGER NOT NULL DEFAULT 1')
+    msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "reported" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN reported INTEGER NOT NULL DEFAULT 0")
+    if "stats" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN stats TEXT")
+    conn.commit()
+    return conn
+
+
+def _coerce_chat_id(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        cid = int(value)
+    except (TypeError, ValueError):
+        return None
+    return cid if cid > 0 else None
+
+
+# ------------------------------------------------------------------- pals --
+# Named personas (PocketPal-style): system prompt, greeting, suggested
+# prompts, colour, talents (which instant features apply) and optional
+# per-pal generation settings (gen NULL = inherit the global defaults).
+
+def _pal_view(row) -> dict:
+    def _j(raw, fallback):
+        try:
+            v = json.loads(raw) if raw else fallback
+        except Exception:
+            return fallback
+        return v if isinstance(v, type(fallback)) else fallback
+    talents = dict(TALENT_DEFAULTS)
+    talents.update({k: bool(v) for k, v in _j(row["talents"], {}).items()
+                    if k in TALENT_DEFAULTS})
+    gen_raw = row["gen"]
+    gen = None
+    if gen_raw:
+        try:
+            g = json.loads(gen_raw)
+            if isinstance(g, dict):
+                gen = _clean_gen(GEN_DEFAULTS, g)
+        except Exception:
+            gen = None
+    return {
+        "id": row["id"], "name": row["name"],
+        "system_prompt": row["system_prompt"] or "",
+        "greeting": row["greeting"] or "",
+        "prompts": [str(p)[:200] for p in _j(row["prompts"], [])][:8],
+        "color": row["color"] if row["color"] in PAL_COLORS else "grey",
+        "talents": talents, "gen": gen,
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+    }
+
+
+def list_pals() -> list[dict]:
+    conn = _history_conn()
+    try:
+        return [_pal_view(r) for r in
+                conn.execute("SELECT * FROM pals ORDER BY id").fetchall()]
+    finally:
+        conn.close()
+
+
+def get_pal(pal_id) -> dict | None:
+    pid = _coerce_chat_id(pal_id)
+    if pid is None:
+        return None
+    conn = _history_conn()
+    try:
+        row = conn.execute("SELECT * FROM pals WHERE id=?", (pid,)).fetchone()
+        return _pal_view(row) if row else None
+    finally:
+        conn.close()
+
+
+def _clean_pal_fields(data, base: dict | None = None) -> dict:
+    """Sanitize pal fields from JSON; `base` supplies defaults on update."""
+    base = base or {}
+    name = str(data.get("name", base.get("name", "")) or "").strip()[:60]
+    system = str(data.get("system_prompt", base.get("system_prompt", "")) or "")[:4000]
+    greeting = str(data.get("greeting", base.get("greeting", "")) or "")[:500]
+    prompts = data.get("prompts", base.get("prompts", []))
+    if not isinstance(prompts, list):
+        prompts = []
+    prompts = [str(p).strip()[:200] for p in prompts if str(p).strip()][:8]
+    color = data.get("color", base.get("color", "grey"))
+    if color not in PAL_COLORS:
+        color = "grey"
+    talents = dict(TALENT_DEFAULTS)
+    talents.update(base.get("talents") or {})
+    raw_t = data.get("talents")
+    if isinstance(raw_t, dict):
+        for k in TALENT_DEFAULTS:
+            if k in raw_t:
+                talents[k] = bool(raw_t[k])
+    if "gen" in data:
+        gen = None if data.get("gen") is None else _clean_gen(GEN_DEFAULTS, data.get("gen"))
+    else:
+        gen = base.get("gen")
+    return {"name": name, "system_prompt": system, "greeting": greeting,
+            "prompts": prompts, "color": color, "talents": talents, "gen": gen}
+
+
+def create_pal(data) -> dict:
+    f = _clean_pal_fields(data if isinstance(data, dict) else {})
+    if not f["name"]:
+        raise ValueError("pal needs a name")
+    now = time.time()
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO pals (name, system_prompt, greeting, prompts, color,"
+            " talents, gen, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (f["name"], f["system_prompt"], f["greeting"], json.dumps(f["prompts"]),
+             f["color"], json.dumps(f["talents"]),
+             json.dumps(f["gen"]) if f["gen"] is not None else None, now, now))
+        conn.commit()
+        pid = int(cur.lastrowid)
+    finally:
+        conn.close()
+    return get_pal(pid)
+
+
+def update_pal(pal_id, data) -> dict | None:
+    current = get_pal(pal_id)
+    if current is None:
+        return None
+    f = _clean_pal_fields(data if isinstance(data, dict) else {}, base=current)
+    if not f["name"]:
+        raise ValueError("pal needs a name")
+    conn = _history_conn()
+    try:
+        conn.execute(
+            "UPDATE pals SET name=?, system_prompt=?, greeting=?, prompts=?,"
+            " color=?, talents=?, gen=?, updated_at=? WHERE id=?",
+            (f["name"], f["system_prompt"], f["greeting"], json.dumps(f["prompts"]),
+             f["color"], json.dumps(f["talents"]),
+             json.dumps(f["gen"]) if f["gen"] is not None else None,
+             time.time(), current["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+    return get_pal(current["id"])
+
+
+def delete_pal(pal_id) -> bool:
+    pid = _coerce_chat_id(pal_id)
+    if pid is None:
+        return False
+    conn = _history_conn()
+    try:
+        cur = conn.execute("DELETE FROM pals WHERE id=?", (pid,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _resolve_pal(pal_id) -> dict | None:
+    return get_pal(pal_id)
+
+
+def resolve_talents(pal: dict | None) -> dict:
+    out = dict(TALENT_DEFAULTS)
+    if pal:
+        out.update(pal.get("talents") or {})
+    return out
+
+
+def resolve_gen(pal: dict | None) -> dict:
+    """Defaults ← global SETTINGS.gen ← pal.gen (jinja always global)."""
+    out = _clean_gen(GEN_DEFAULTS, SETTINGS["gen"])
+    if pal and pal.get("gen"):
+        out = _clean_gen(out, pal["gen"])
+    out["jinja"] = bool(SETTINGS["gen"].get("jinja"))
+    return out
+
+
+def create_chat(title: str | None = None) -> int:
+    now = time.time()
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO chats (title, created_at, updated_at) VALUES (?, ?, ?)",
+            (title, now, now))
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def list_chats(limit: int = 50) -> list[dict]:
+    conn = _history_conn()
+    try:
+        rows = conn.execute(
+            "SELECT c.id, c.title, c.pinned, c.\"read\", c.created_at, c.updated_at,"
+            " (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS count"
+            " FROM chats c ORDER BY c.pinned DESC, c.updated_at DESC LIMIT ?",
+            (limit,)).fetchall()
+        return [{"id": r["id"], "title": r["title"] or "New chat",
+                 "pinned": bool(r["pinned"]), "read": bool(r["read"]),
+                 "created_at": r["created_at"], "updated_at": r["updated_at"],
+                 "count": r["count"]} for r in rows]
+    finally:
+        conn.close()
+
+
+def _history_count() -> int:
+    return _history_stats()["chats"]
+
+
+def _history_stats() -> dict:
+    try:
+        conn = _history_conn()
+        try:
+            chats = int(conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0])
+            messages = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+            memories = int(conn.execute(
+                "SELECT COUNT(*) FROM personal_memories").fetchone()[0])
+            return {"chats": chats, "messages": messages, "memories": memories}
+        finally:
+            conn.close()
+    except Exception:
+        return {"chats": 0, "messages": 0, "memories": 0}
+
+
+def get_chat(chat_id: int) -> dict | None:
+    conn = _history_conn()
+    try:
+        row = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        if row is None:
+            return None
+        msgs = conn.execute(
+            "SELECT id, role, content, source, reported, stats, created_at FROM messages"
+            " WHERE chat_id = ? ORDER BY id ASC", (chat_id,)).fetchall()
+        return {"id": row["id"], "title": row["title"] or "New chat",
+                "pinned": bool(row["pinned"]), "read": bool(row["read"]),
+                "created_at": row["created_at"], "updated_at": row["updated_at"],
+                "messages": [{"id": m["id"], "role": m["role"], "content": m["content"],
+                              "source": m["source"], "reported": m["reported"] or 0,
+                              "stats": _loads_stats(m["stats"]),
+                              "created_at": m["created_at"]}
+                             for m in msgs]}
+    finally:
+        conn.close()
+
+
+def delete_chat(chat_id: int) -> bool:
+    conn = _history_conn()
+    try:
+        conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+        cur = conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _chat_summary(conn: sqlite3.Connection, chat_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT c.id, c.title, c.pinned, c.\"read\", c.created_at, c.updated_at,"
+        " (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS count"
+        " FROM chats c WHERE c.id = ?", (chat_id,)).fetchone()
+    if row is None:
+        return None
+    return {"id": row["id"], "title": row["title"] or "New chat",
+            "pinned": bool(row["pinned"]), "read": bool(row["read"]),
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "count": row["count"]}
+
+
+def update_chat_meta(chat_id: int, pinned=None, read=None, title=None) -> dict | None:
+    """Pin / read-unread / rename a chat; returns its fresh summary or None."""
+    conn = _history_conn()
+    try:
+        sets: list[str] = []
+        params: list = []
+        if pinned is not None:
+            sets.append("pinned = ?")
+            params.append(1 if pinned else 0)
+        if read is not None:
+            sets.append('"read" = ?')
+            params.append(1 if read else 0)
+        if title is not None:
+            clean_title = re.sub(r"\s+", " ", str(title)).strip()[:80]
+            if clean_title:
+                sets.append("title = ?")
+                params.append(clean_title)
+        if sets:
+            params.append(chat_id)
+            conn.execute(f"UPDATE chats SET {', '.join(sets)} WHERE id = ?", params)
+            conn.commit()
+        return _chat_summary(conn, chat_id)
+    finally:
+        conn.close()
+
+
+def branch_chat(chat_id: int, message_id: int | None) -> dict | None:
+    """New chat copied up to a message: including it for assistant replies,
+    excluding it for user messages (so the input can be edited & resent)."""
+    if message_id is None:
+        return None
+    conn = _history_conn()
+    try:
+        row = conn.execute("SELECT id, title FROM chats WHERE id = ?",
+                           (chat_id,)).fetchone()
+        if row is None:
+            return None
+        target = conn.execute(
+            "SELECT id, role FROM messages WHERE id = ? AND chat_id = ?",
+            (message_id, chat_id)).fetchone()
+        if target is None:
+            return None
+        op = "<" if target["role"] == "user" else "<="
+        msgs = conn.execute(
+            f"SELECT role, content, source, stats, created_at FROM messages"
+            f" WHERE chat_id = ? AND id {op} ? ORDER BY id ASC",
+            (chat_id, message_id)).fetchall()
+        base = (row["title"] or "").strip()
+        new_title = (base[:56].rstrip() + " ⎇") if base else None
+        now = time.time()
+        cur = conn.execute(
+            "INSERT INTO chats (title, created_at, updated_at) VALUES (?, ?, ?)",
+            (new_title, now, now))
+        new_id = int(cur.lastrowid)
+        conn.executemany(
+            "INSERT INTO messages (chat_id, role, content, source, stats, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [(new_id, m["role"], m["content"], m["source"], m["stats"], m["created_at"])
+             for m in msgs])
+        conn.commit()
+        return {"id": new_id, "title": new_title or "Branched chat",
+                "copied": len(msgs), "chat": get_chat(new_id)}
+    finally:
+        conn.close()
+
+
+
+def duplicate_chat(chat_id: int) -> dict | None:
+    """Copy a whole chat (PocketPal "Duplicate chat history")."""
+    conn = _history_conn()
+    try:
+        row = conn.execute("SELECT title FROM chats WHERE id = ?",
+                           (chat_id,)).fetchone()
+        if row is None:
+            return None
+        msgs = conn.execute(
+            "SELECT role, content, source, reported, stats, created_at"
+            " FROM messages WHERE chat_id = ? ORDER BY id ASC",
+            (chat_id,)).fetchall()
+        base = (row["title"] or "").strip()
+        new_title = (base[:56].rstrip() + " ⎇") if base else None
+        now = time.time()
+        cur = conn.execute(
+            "INSERT INTO chats (title, created_at, updated_at) VALUES (?, ?, ?)",
+            (new_title, now, now))
+        new_id = int(cur.lastrowid)
+        conn.executemany(
+            "INSERT INTO messages (chat_id, role, content, source, reported,"
+            " stats, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(new_id, m["role"], m["content"], m["source"], m["reported"],
+              m["stats"], m["created_at"]) for m in msgs])
+        conn.commit()
+    finally:
+        conn.close()
+    return get_chat(new_id)
+
+
+def import_chats(data) -> tuple[int, list[int]]:
+    """Import chats from an export file ({chats:[...]} or one chat object)."""
+    chats = data.get("chats") if isinstance(data, dict) else None
+    if chats is None and isinstance(data, dict) and data.get("messages"):
+        chats = [data]
+    if not isinstance(chats, list) or not chats:
+        raise ValueError("no chats to import")
+    ids: list[int] = []
+    now = time.time()
+    conn = _history_conn()
+    try:
+        for ch in chats[:50]:
+            if not isinstance(ch, dict):
+                continue
+            title = str(ch.get("title") or "Imported chat")[:120] or "Imported chat"
+            cur = conn.execute(
+                "INSERT INTO chats (title, created_at, updated_at) VALUES (?, ?, ?)",
+                (title, now, now))
+            new_id = int(cur.lastrowid)
+            rows = []
+            msgs = ch.get("messages") if isinstance(ch.get("messages"), list) else []
+            for m in msgs[:1000]:
+                if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
+                    continue
+                content = str(m.get("content") or "")[:200000]
+                if not content:
+                    continue
+                stats = m.get("stats")
+                ts = m.get("created_at")
+                rows.append((new_id, m["role"], content,
+                             str(m.get("source") or "")[:120] or None,
+                             1 if m.get("reported") else 0,
+                             json.dumps(stats) if isinstance(stats, dict) else None,
+                             float(ts) if isinstance(ts, (int, float)) else now))
+            conn.executemany(
+                "INSERT INTO messages (chat_id, role, content, source, reported,"
+                " stats, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            ids.append(new_id)
+        conn.commit()
+    finally:
+        conn.close()
+    if not ids:
+        raise ValueError("no valid chats to import")
+    return len(ids), ids
+
+def delete_message(chat_id: int, message_id: int) -> bool:
+    conn = _history_conn()
+    try:
+        cur = conn.execute("DELETE FROM messages WHERE id = ? AND chat_id = ?",
+                           (message_id, chat_id))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def add_reply(chat_id: int, ai: str, source: str | None = None,
+              restore_id: int | None = None, stats: dict | None = None) -> None:
+    """Append only an assistant reply (redo / edit-resend: prompt exists).
+    restore_id re-inserts at the deleted reply's id, so redoing a mid-chat
+    reply keeps its place instead of jumping to the end."""
+    now = time.time()
+    st = json.dumps(stats) if stats else None
+    conn = _history_conn()
+    try:
+        if restore_id is not None:
+            conn.execute(
+                "INSERT INTO messages (id, chat_id, role, content, source, stats, created_at)"
+                " VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                (restore_id, chat_id, ai, source, st, now))
+        else:
+            conn.execute(
+                "INSERT INTO messages (chat_id, role, content, source, stats, created_at)"
+                " VALUES (?, 'assistant', ?, ?, ?, ?)", (chat_id, ai, source, st, now))
+        conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def report_message(chat_id: int, message_id: int) -> bool:
+    """Flag an assistant reply as reported by the user (on-device only)."""
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE messages SET reported = 1"
+            " WHERE id = ? AND chat_id = ? AND role = 'assistant'",
+            (message_id, chat_id))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def edit_message(chat_id: int, message_id: int, content: str) -> bool:
+    """Rewrite a user prompt and drop everything after it (edit-and-resend)."""
+    text = (content or "").strip()
+    if not text:
+        return False
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE messages SET content = ?"
+            " WHERE id = ? AND chat_id = ? AND role = 'user'",
+            (text[:4000], message_id, chat_id))
+        if cur.rowcount == 0:
+            return False
+        conn.execute("DELETE FROM messages WHERE chat_id = ? AND id > ?",
+                     (chat_id, message_id))
+        conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?",
+                     (time.time(), chat_id))
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def add_turn(chat_id: int, user: str, ai: str, source: str | None = None,
+             stats: dict | None = None) -> None:
+    now = time.time()
+    st = json.dumps(stats) if stats else None
+    conn = _history_conn()
+    try:
+        conn.execute(
+            "INSERT INTO messages (chat_id, role, content, source, created_at)"
+            " VALUES (?, 'user', ?, NULL, ?)", (chat_id, user, now))
+        conn.execute(
+            "INSERT INTO messages (chat_id, role, content, source, stats, created_at)"
+            " VALUES (?, 'assistant', ?, ?, ?, ?)", (chat_id, ai, source, st, now))
+        title = re.sub(r"\s+", " ", (user or "")).strip()
+        if len(title) > 42:
+            title = title[:42].rstrip() + "…"
+        conn.execute(
+            "UPDATE chats SET updated_at = ?, title = COALESCE(title, ?) WHERE id = ?",
+            (now, title or None, chat_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def chat_turns(chat_id: int, pairs: int = 4) -> list[dict[str, str]]:
+    """Last ``pairs`` user/assistant exchanges of a chat, for model context."""
+    conn = _history_conn()
+    try:
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE chat_id = ?"
+            " ORDER BY id DESC LIMIT ?", (chat_id, pairs * 2)).fetchall()
+    finally:
+        conn.close()
+    rows = list(reversed(rows))
+    turns: list[dict[str, str]] = []
+    i = 0
+    while i + 1 < len(rows):
+        if rows[i]["role"] == "user" and rows[i + 1]["role"] == "assistant":
+            turns.append({"user": rows[i]["content"], "ai": rows[i + 1]["content"]})
+            i += 2
+        else:
+            i += 1
+    return turns[-pairs:]
+
+
+def clear_all_chats() -> int:
+    conn = _history_conn()
+    try:
+        n = int(conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0])
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM chats")
+        conn.commit()
+        return n
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------- personal intelligence --
+# On-device profile + remembered facts. The chat can save/recall them in
+# plain words ("remember that ...", "my name is ...", "what do you
+# remember?") and they are injected into the model prompt as context.
+
+def get_personal() -> dict:
+    conn = _history_conn()
+    try:
+        row = conn.execute(
+            "SELECT name, about FROM personal_profile WHERE id = 1").fetchone()
+        mems = conn.execute(
+            "SELECT id, text, created_at FROM personal_memories"
+            " ORDER BY id ASC").fetchall()
+        return {
+            "name": (row["name"] if row else None),
+            "about": (row["about"] if row else None),
+            "memories": [{"id": m["id"], "text": m["text"],
+                          "created_at": m["created_at"]} for m in mems],
+        }
+    finally:
+        conn.close()
+
+
+def set_profile(name: str | None = None, about: str | None = None,
+                keep_name: bool = False, keep_about: bool = False) -> dict:
+    current = get_personal()
+    final_name = current["name"] if keep_name else (name or None)
+    final_about = current["about"] if keep_about else (about or None)
+    conn = _history_conn()
+    try:
+        conn.execute(
+            "INSERT INTO personal_profile (id, name, about, updated_at) VALUES (1, ?, ?, ?)"
+            " ON CONFLICT(id) DO UPDATE SET name=excluded.name, about=excluded.about,"
+            " updated_at=excluded.updated_at",
+            (final_name, final_about, time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+    return get_personal()
+
+
+def add_memory(text: str) -> dict:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()[:300]
+    if not clean:
+        raise ValueError("empty memory")
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO personal_memories (text, created_at) VALUES (?, ?)",
+            (clean, time.time()))
+        conn.commit()
+        return {"id": int(cur.lastrowid), "text": clean}
+    finally:
+        conn.close()
+
+
+def delete_memory(memory_id: int) -> bool:
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "DELETE FROM personal_memories WHERE id = ?", (memory_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def forget_matching(fragment: str) -> int:
+    conn = _history_conn()
+    try:
+        cur = conn.execute(
+            "DELETE FROM personal_memories WHERE lower(text) LIKE ?",
+            (f"%{fragment.strip().lower()}%",))
+        conn.commit()
+        return int(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def clear_personal() -> None:
+    conn = _history_conn()
+    try:
+        conn.execute("DELETE FROM personal_memories")
+        conn.execute("DELETE FROM personal_profile")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def personal_context_text(limit: int = 800) -> str:
+    """Compact text injected into the model system prompt ('' when empty)."""
+    try:
+        data = get_personal()
+    except Exception:
+        return ""
+    lines = []
+    if data.get("name"):
+        lines.append(f"User's name: {data['name']}")
+    if data.get("about"):
+        lines.append(f"About the user: {data['about']}")
+    for mem in data["memories"][:20]:
+        lines.append(f"- {mem['text']}")
+    return "\n".join(lines)[:limit]
+
+
+def _try_personal_command(clean: str) -> tuple[str, str] | None:
+    """Personal-intelligence chat commands. Returns (reply, source) or None.
+    Runs before the model (and before generic instant replies) so saved
+    facts are available immediately, on any device, with no model."""
+    text = (clean or "").strip()
+    low = text.lower()
+    key = _norm_key(text)
+
+    m = re.match(r"(?:please\s+)?remember\s+(?:that\s+)?(.+)$", text, re.I | re.S)
+    if m:
+        fact = m.group(1).strip().rstrip(".")
+        try:
+            add_memory(fact)
+        except Exception:
+            return "I couldn't save that (memory storage unavailable).", "Personal memory"
+        return f"Saved to your personal memory: {fact}", "Personal memory"
+
+    m = re.match(r"my name is\s+(.+)$", text, re.I)
+    if m:
+        name = m.group(1).strip().strip(".!")[:60]
+        if name:
+            set_profile(name=name, keep_about=True)
+            return f"Nice to meet you, {name}! I've saved your name.", "Personal memory"
+
+    if key in ("what is my name", "whats my name", "who am i"):
+        data = get_personal()
+        if data.get("name"):
+            return f"Your name is {data['name']}.", "Personal memory"
+        return "You haven't told me your name yet — say: my name is …", "Personal memory"
+
+    if re.search(r"\b(what|anything)\b.*\b(remember|know about me|memory)\b", low) \
+            or key in ("what do you remember", "what do you know about me"):
+        data = get_personal()
+        parts = []
+        if data.get("name"):
+            parts.append(f"Your name is {data['name']}.")
+        if data.get("about"):
+            parts.append(f"About you: {data['about']}")
+        if data["memories"]:
+            parts.append("I remember:")
+            parts.extend(f"- {mem['text']}" for mem in data["memories"][-20:])
+        if not parts:
+            return ("I don't know anything about you yet. Say "
+                    "\"remember that …\" or \"my name is …\" and I'll save it here, "
+                    "on this device only."), "Personal memory"
+        return "\n".join(parts), "Personal memory"
+
+    m = re.match(r"forget\s+(?:that\s+)?(.+)$", text, re.I | re.S)
+    if m and m.group(1).strip().lower() not in ("everything", "all", "everything about me"):
+        frag = m.group(1).strip().rstrip(".")
+        n = forget_matching(frag)
+        return (f"Forgot {n} memor{'y' if n == 1 else 'ies'} matching \"{frag}\"."
+                if n else f"Nothing saved matches \"{frag}\"."), "Personal memory"
+
+    if key in ("forget everything", "forget all", "forget everything about me"):
+        clear_personal()
+        return "Done — I've forgotten your profile and all saved memories.", "Personal memory"
+
+    greetings = {
+        "hi": "Hello", "hello": "Hello", "hey": "Hey",
+        "hello there": "Hello", "hi there": "Hello", "hey there": "Hey",
+        "good morning": "Good morning", "good afternoon": "Good afternoon",
+        "good evening": "Good evening",
+    }
+    if key in greetings:
+        name = get_personal().get("name")
+        if name:
+            return (f"{greetings[key]}, {name}! I'm ready—what would you like to do?",
+                    "Personal memory")
+    return None
+
+
+_download_state = {"running": False, "file": None, "done": 0, "total": 0, "error": None}
+_download_lock = threading.Lock()
+
+
+def _engine_pref() -> str:
+    return (os.environ.get("ARGON_ENGINE") or "auto").strip().lower()
+
+
+def _has_llama_cpp() -> bool:
+    """True when the llama-cpp-python bindings (the same native llama.cpp
+    library PocketPal embeds inside its app) are importable."""
+    if _engine_pref() == "server":
+        return False
+    try:
+        import llama_cpp  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _engine_kind(has_local=None, has_binary=None) -> str:
+    if has_local is None:
+        has_local = _has_llama_cpp()
+    if has_binary is None:
+        has_binary = bool(_find_llama_bin())
+    if has_local:
+        return "llama.cpp in-process (PocketPal-style)"
+    if has_binary:
+        return "llama-server"
+    return "instant"
+
+
+def _local_llama_instance(base: str, path: str):
+    """Load (once) the GGUF into this process via llama.cpp — the
+    PocketPal way: engine and app in one process, no server binary."""
+    global _local_llama, _local_llama_key, _loaded_file
+    key = (base, int(SETTINGS["ctx"]), bool(SETTINGS["mmap"]))
+    with _local_llama_lock:
+        if _local_llama is not None and _local_llama_key == key:
+            return _local_llama
+        _local_llama = None
+        _local_llama_key = None
+        gc.collect()
+        from llama_cpp import Llama
+        threads = max(1, min(4, os.cpu_count() or 2))
+        try:
+            llm = Llama(model_path=path, n_ctx=key[1], n_threads=threads,
+                        use_mmap=key[2], verbose=False)
+        except TypeError:
+            llm = Llama(model_path=path, n_ctx=key[1], n_threads=threads, verbose=False)
+        _local_llama = llm
+        _local_llama_key = key
+        _loaded_file = base
+        return llm
+
+
+def _local_prompt(messages) -> str:
+    parts = [f"{m['role']}: {m['content']}" for m in messages]
+    parts.append("assistant:")
+    return "\n".join(parts)
+
+
+def _local_create(llm, messages, stream: bool, pal, max_tokens):
+    gen = resolve_gen(pal)
+    mt = max_tokens if max_tokens is not None else (gen["n_predict"] if gen["n_predict"] > 0 else 512)
+    try:
+        mt = max(1, min(8192, int(mt)))
+    except (TypeError, ValueError):
+        mt = 512
+    kwargs = {
+        "temperature": gen["temperature"], "top_p": gen["top_p"],
+        "top_k": gen["top_k"], "repeat_penalty": gen["penalty_repeat"],
+        "max_tokens": mt,
+    }
+    if gen["seed"] >= 0:
+        kwargs["seed"] = gen["seed"]
+    try:
+        return llm.create_chat_completion(messages=messages, stream=stream, **kwargs)
+    except TypeError:
+        return llm.create_completion(prompt=_local_prompt(messages), stream=stream, **kwargs)
+
+
+def _find_llama_bin() -> str | None:
+    env = os.environ.get("ARGON_LLAMA_BIN")
+    candidates = [env] if env else []
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    candidates += [
+        os.path.join(BASE_DIR, "bin", exe),
+        os.path.join(BASE_DIR, exe),
+        shutil.which("llama-server"),
+        shutil.which("llama-server.exe"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _installed_files() -> list[str]:
+    out = []
+    try:
+        names = sorted(os.listdir(MODELS_DIR))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(MODELS_DIR, name)
+        if name.lower().endswith(".gguf") and os.path.isfile(path) and os.path.getsize(path) > 50_000_000:
+            out.append(name)
+    return out
+
+
+def _resolve_model_path() -> str | None:
+    """Selected model first, then catalog order (phone model first)."""
+    installed = _installed_files()
+    if not installed:
+        return None
+    env_model = os.environ.get("ARGON_MODEL")
+    ordered: list[str] = []
+    if _selected_file:
+        ordered.append(os.path.basename(_selected_file))
+    if env_model:
+        ordered.append(os.path.basename(env_model))
+    ordered += [m["file"] for m in MODELS]
+    ordered += installed
+    lowered = {name.lower(): name for name in installed}
+    for want in ordered:
+        hit = lowered.get(str(want).lower())
+        if hit:
+            return os.path.join(MODELS_DIR, hit)
+    return None
+
+
+def _llama_healthy() -> bool:
+    try:
+        req = urllib.request.Request(LLAMA_HEALTH, method="GET")
+        with urllib.request.urlopen(req, timeout=1) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _stop_llama_locked() -> None:
+    global _llama_proc, _loaded_file, _local_llama, _local_llama_key
+    if _local_llama is not None:
+        with _local_llama_lock:
+            _local_llama = None
+            _local_llama_key = None
+        gc.collect()
+    if _llama_proc is not None and _llama_proc.poll() is None:
+        try:
+            _llama_proc.terminate()
+            _llama_proc.wait(timeout=5)
+        except Exception:
+            try:
+                _llama_proc.kill()
+            except Exception:
+                pass
+    _llama_proc = None
+    _loaded_file = None
+
+
+def stop_llama() -> None:
+    with _llama_lock:
+        _stop_llama_locked()
+
+
+atexit.register(stop_llama)
+
+
+def ensure_llama() -> tuple[bool, str | None, str | None]:
+    """Lazily boot llama-server with the resolved model. Returns
+    (ok, model_basename, error_message). Sticky: never swaps models unless
+    the user selected a different file."""
+    global _llama_proc, _loaded_file
+    with _llama_lock:
+        path = _resolve_model_path()
+        if not path:
+            return False, None, (
+                "No model downloaded yet. Tap Models above (or run: "
+                "python3 download_models.py --phone) to get the ~400 MB phone model."
+            )
+        base = os.path.basename(path)
+        if _has_llama_cpp():
+            # PocketPal-style: run llama.cpp in-process (same process as
+            # the app) instead of spawning a llama-server binary.
+            if _llama_proc is not None and _llama_proc.poll() is None:
+                _stop_llama_locked()
+            try:
+                _local_llama_instance(base, path)
+                return True, base, None
+            except Exception as exc:
+                if not _find_llama_bin():
+                    return False, base, (
+                        f"llama.cpp in-process engine failed to load the model ({exc}). "
+                        "Try the smaller phone model, or run setup_phone.sh."
+                    )
+                # fall through to the llama-server binary below
+        if _llama_proc is not None and _llama_proc.poll() is None and _loaded_file == base:
+            if _llama_healthy():
+                return True, base, None
+        binary = _find_llama_bin()
+        if not binary:
+            if _llama_healthy() and _loaded_file == base:
+                return True, base, None
+            return False, base, (
+                "Model found, but the llama-server program is missing. "
+                "Run setup_phone.sh (phone) or setup_pc — see README.md."
+            )
+        _stop_llama_locked()
+        threads = str(max(1, min(4, os.cpu_count() or 2)))
+        extra = []
+        if SETTINGS["mlock"]:
+            extra.append("--mlock")
+        if not SETTINGS["mmap"]:
+            extra.append("--no-mmap")
+        if SETTINGS["repack"]:
+            extra.append("--repack")
+        if SETTINGS["gen"].get("jinja"):
+            extra.append("--jinja")
+        ctx = str(SETTINGS["ctx"])
+        attempts = [
+            [binary, "-m", path, "--host", "127.0.0.1", "--port", "8081",
+             "--ctx-size", ctx, "-np", "1", "--threads", threads,
+             "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--no-warmup"] + extra,
+            [binary, "-m", path, "--host", "127.0.0.1", "--port", "8081",
+             "--ctx-size", ctx, "-np", "1", "--threads", threads, "--no-warmup"] + extra,
+        ]
+        for cmd in attempts:
+            try:
+                _llama_proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "HIGH_PRIORITY_CLASS", 0) if os.name == "nt" else 0,
+                )
+            except Exception:
+                continue
+            for _ in range(120):  # up to ~60 s: slow phone flash can take a while
+                if _llama_proc.poll() is not None:
+                    break
+                if _llama_healthy():
+                    _loaded_file = base
+                    return True, base, None
+                time.sleep(0.5)
+            _stop_llama_locked()
+        return False, base, "llama-server failed to start (out of memory?). Try the smaller phone model."
+
+
+def _strip_think(text: str) -> str:
+    """Remove <think>…</think> reasoning blocks (per-pal gen setting)."""
+    s = re.sub(r"(?is)<think>.*?</think>", "", text or "")
+    s = re.sub(r"(?is)<think>.*$", "", s)
+    return s.strip()
+
+
+def _messages(prompt: str, chat_id: int | None = None,
+              pal: dict | None = None) -> list[dict]:
+    pal_system = (pal.get("system_prompt") or "").strip() if pal else ""
+    system = pal_system or SYSTEM_PROMPT
+    ctx = personal_context_text()
+    if ctx:
+        system += ("\n\nPersonal facts about the user (saved privately on this "
+                   f"device — use them when relevant):\n{ctx}")
+    msgs = [{"role": "system", "content": system}]
+    if chat_id is not None:
+        try:
+            turns = chat_turns(chat_id)
+        except Exception:
+            turns = []
+    else:
+        with HISTORY_LOCK:
+            turns = list(HISTORY[-4:])
+    for turn in turns:
+        msgs.append({"role": "user", "content": turn["user"][:800]})
+        msgs.append({"role": "assistant", "content": turn["ai"][:800]})
+    msgs.append({"role": "user", "content": (prompt or "")[:2000]})
+    return msgs
+
+
+def _loads_stats(raw) -> dict | None:
+    """Parse a stored stats JSON blob; junk/legacy rows yield None."""
+    if not raw:
+        return None
+    try:
+        v = json.loads(raw)
+    except Exception:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def _now_stats(t0: float) -> dict:
+    """Instant-reply stats: total ms so far (TTFT == total, one-shot)."""
+    ms = round((time.perf_counter() - t0) * 1000, 2)
+    return {"ms": ms, "ttft_ms": ms}
+
+
+def _persist_turn(chat_id: int | None, user: str, ai: str, source: str | None,
+                  skip_user: bool = False, restore_id: int | None = None,
+                  stats: dict | None = None) -> None:
+    """Save a completed turn to the chat's history. Failure (e.g. full disk)
+    must never break the chat itself, so DB errors are swallowed here.
+    skip_user: redo/edit-resend — the prompt row already exists."""
+    if chat_id is None:
+        return
+    try:
+        if skip_user:
+            add_reply(chat_id, ai, source, restore_id=restore_id, stats=stats)
+        else:
+            add_turn(chat_id, user, ai, source, stats=stats)
+    except Exception:
+        pass
+
+
+def _regen_take(chat_id: int | None, regen_mid) -> int | None:
+    """Redo step 1: take the old reply out (so generation runs without it
+    in context). Returns its id for in-place restore on save, else None
+    (no such reply — callers then fall back to a normal turn)."""
+    mid = _coerce_chat_id(regen_mid)
+    if mid is None or chat_id is None:
+        return None
+    try:
+        return mid if delete_message(chat_id, mid) else None
+    except Exception:
+        return None
+
+
+def _remember(user: str, ai: str, chat_id: int | None = None, source: str | None = None,
+              skip_user: bool = False, restore_id: int | None = None,
+              stats: dict | None = None) -> None:
+    if chat_id is not None:
+        _persist_turn(chat_id, user, ai, source, skip_user=skip_user,
+                      restore_id=restore_id, stats=stats)
+        return
+    with HISTORY_LOCK:
+        HISTORY.append({"user": user, "ai": ai})
+        while len(HISTORY) > 4:
+            HISTORY.pop(0)
+
+
+def _payload(prompt: str, stream: bool, chat_id: int | None = None,
+             pal: dict | None = None, max_tokens=None) -> bytes:
+    gen = resolve_gen(pal)
+    body = {
+        "messages": _messages(prompt, chat_id, pal),
+        "temperature": gen["temperature"],
+        "top_k": gen["top_k"],
+        "top_p": gen["top_p"],
+        "min_p": gen["min_p"],
+        "repeat_penalty": gen["penalty_repeat"],
+        "repeat_last_n": gen["penalty_last_n"],
+        "frequency_penalty": gen["penalty_freq"],
+        "presence_penalty": gen["penalty_present"],
+        "stream": stream,
+    }
+    if gen["n_predict"] > 0:
+        body["max_tokens"] = gen["n_predict"]
+    if gen["seed"] >= 0:
+        body["seed"] = gen["seed"]
+    if gen["mirostat"] > 0:
+        body["mirostat"] = gen["mirostat"]
+        body["mirostat_tau"] = 5.0
+        body["mirostat_eta"] = 0.1
+    if gen["typical_p"] < 1.0:
+        body["typical_p"] = gen["typical_p"]
+    if gen["xtc_probability"] > 0:
+        body["xtc_probability"] = gen["xtc_probability"]
+        body["xtc_threshold"] = gen["xtc_threshold"]
+    if max_tokens is not None:
+        try:
+            body["max_tokens"] = max(1, min(8192, int(max_tokens)))
+        except (TypeError, ValueError):
+            pass
+    return json.dumps(body).encode("utf-8")
+
+
+def ask_model(prompt: str, chat_id: int | None = None,
+              pal: dict | None = None, max_tokens=None) -> str:
+    if _local_llama is not None:
+        path = _resolve_model_path()
+        if path:
+            llm = _local_llama_instance(os.path.basename(path), path)
+            with _local_gen_lock:
+                out = _local_create(llm, _messages(prompt, chat_id, pal), False, pal, max_tokens)
+            return _clean_reply(out["choices"][0]["message"]["content"])
+    req = urllib.request.Request(LLAMA_URL, data=_payload(prompt, False, chat_id, pal, max_tokens),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return _clean_reply(data["choices"][0]["message"]["content"])
+
+
+def stream_model(prompt: str, chat_id: int | None = None, pal: dict | None = None,
+                 max_tokens=None):
+    """Yield token strings from the active engine's stream."""
+    if _local_llama is not None:
+        path = _resolve_model_path()
+        if path:
+            llm = _local_llama_instance(os.path.basename(path), path)
+            with _local_gen_lock:
+                out = _local_create(llm, _messages(prompt, chat_id, pal), True, pal, max_tokens)
+                for chunk in out:
+                    try:
+                        delta = chunk["choices"][0].get("delta", {}).get("content")
+                    except Exception:
+                        continue
+                    if delta:
+                        yield delta
+            return
+    req = urllib.request.Request(LLAMA_URL, data=_payload(prompt, True, chat_id, pal, max_tokens),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:]
+            if payload == "[DONE]":
+                break
+            try:
+                delta = json.loads(payload)["choices"][0].get("delta", {}).get("content")
+            except Exception:
+                continue
+            if delta:
+                yield delta
+
+
+def answer(prompt: str, chat_id: int | None = None, regen_mid=None,
+           pal_id=None, think=None, max_tokens=None) -> dict:
+    chat_id = _coerce_chat_id(chat_id)
+    pal = _resolve_pal(pal_id)
+    talents = resolve_talents(pal)
+    _include_thinking = (resolve_gen(pal)["include_thinking"]
+                         if think is None else bool(think))
+    t0 = time.perf_counter()
+    clean = (prompt or "").strip()
+    if not clean:
+        return {"reply": "Type a message first.", "source": "instant", "ms": 0.0,
+                "model": None, "chat_id": chat_id}
+    regen_id = _regen_take(chat_id, regen_mid)
+
+    def _st() -> dict:
+        return _now_stats(t0)
+
+    # False-premise corrections win over everything (even memory saving).
+    premise = _premise_correction_reply(clean)
+    if premise is not None:
+        _persist_turn(chat_id, clean, premise, "Premise check", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+        return {"reply": premise, "source": "Premise check", "chat_id": chat_id,
+                "ms": round((time.perf_counter() - t0) * 1000, 2), "model": None}
+    personal = _try_personal_command(clean)
+    if personal is not None:
+        reply, source = personal
+        _persist_turn(chat_id, clean, reply, source, skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+        return {"reply": reply, "source": source, "chat_id": chat_id,
+                "ms": round((time.perf_counter() - t0) * 1000, 2), "model": None}
+    instant = instant_reply(clean, talents)
+    if instant is not None:
+        reply, source = instant
+        _persist_turn(chat_id, clean, reply, source, skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+        return {"reply": reply, "source": source, "chat_id": chat_id,
+                "ms": round((time.perf_counter() - t0) * 1000, 2), "model": None}
+    ok, model_file, error = ensure_llama()
+    if not ok:
+        _persist_turn(chat_id, clean, error, "no-model", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+        return {"reply": error, "source": "no-model", "chat_id": chat_id,
+                "ms": round((time.perf_counter() - t0) * 1000, 2), "model": model_file}
+    try:
+        reply = ask_model(clean, chat_id, pal, max_tokens)
+    except Exception as exc:
+        err_reply = f"Model error: {exc}"
+        _persist_turn(chat_id, clean, err_reply, "model-error", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+        return {"reply": err_reply, "source": "model-error", "chat_id": chat_id,
+                "ms": round((time.perf_counter() - t0) * 1000, 2), "model": model_file}
+    reply = _clean_reply(reply) or "No response received."
+    if not _include_thinking:
+        reply = _strip_think(reply) or "No response received."
+    _remember(clean, reply, chat_id, f"model:{model_file}", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+    return {"reply": reply, "source": f"model:{model_file}", "chat_id": chat_id,
+            "ms": round((time.perf_counter() - t0) * 1000, 2), "model": model_file}
+
+
+def stream_answer(prompt: str, chat_id: int | None = None, regen_mid=None,
+                  pal_id=None, think=None, max_tokens=None):
+    """SSE events: token... then done. Instant replies never touch llama."""
+    chat_id = _coerce_chat_id(chat_id)
+    pal = _resolve_pal(pal_id)
+    talents = resolve_talents(pal)
+    _include_thinking = (resolve_gen(pal)["include_thinking"]
+                         if think is None else bool(think))
+    regen_id = _regen_take(chat_id, regen_mid)
+    t0 = time.perf_counter()
+    _rich: dict = {}
+
+    def _st() -> dict:
+        return _rich or _now_stats(t0)
+
+    clean = (prompt or "").strip()
+    # Same order as answer(): premise -> personal -> instant. No model boot.
+    routed = None
+    if clean:
+        premise = _premise_correction_reply(clean)
+        if premise is not None:
+            routed = (premise, "Premise check")
+        else:
+            routed = _try_personal_command(clean) or instant_reply(clean, talents)
+    if routed is not None:
+        reply, source = routed
+        stats = _st()
+        _persist_turn(chat_id, clean, reply, source, skip_user=regen_id is not None, restore_id=regen_id, stats=stats)
+        yield {"type": "token", "token": reply}
+        yield {"type": "done", "reply": reply, "source": source, "model": None,
+               "chat_id": chat_id, "ms": round((time.perf_counter() - t0) * 1000, 2), "stats": stats}
+        return
+    ok, model_file, error = ensure_llama()
+    if not ok:
+        stats = _st()
+        _persist_turn(chat_id, clean, error, "no-model", skip_user=regen_id is not None, restore_id=regen_id, stats=stats)
+        yield {"type": "token", "token": error}
+        yield {"type": "done", "reply": error, "source": "no-model", "model": model_file,
+               "chat_id": chat_id, "ms": round((time.perf_counter() - t0) * 1000, 2), "stats": stats}
+        return
+    chunks: list[str] = []
+    first_ts = None
+    last_ts = None
+    try:
+        for token in stream_model(clean, chat_id, pal, max_tokens):
+            now = time.perf_counter()
+            if first_ts is None:
+                first_ts = now
+            last_ts = now
+            chunks.append(token)
+            yield {"type": "token", "token": token}
+    except Exception as exc:
+        note = f"\nModel error: {exc}"
+        if not chunks:
+            yield {"type": "token", "token": note.strip()}
+        chunks.append(note)
+    reply = _clean_reply("".join(chunks)) or "No response received."
+    if not _include_thinking:
+        reply = _strip_think(reply) or "No response received."
+    _total_ms = round((time.perf_counter() - t0) * 1000, 2)
+    _ttft_s = (first_ts - t0) if first_ts else 0.0
+    _gen_s = (last_ts - first_ts) if (first_ts and last_ts and last_ts > first_ts) else 0.0
+    try:
+        _prompt_chars = sum(len(str(m.get("content", ""))) for m in _messages(clean, chat_id, pal))
+    except Exception:
+        _prompt_chars = len(clean)
+    _est_prompt_tok = max(1, _prompt_chars // 4)
+    _rich.update({
+        "ms": _total_ms,
+        "ttft_ms": round((first_ts - t0) * 1000, 2) if first_ts else _total_ms,
+        "tokens": len(chunks),
+        "gen_ms": (round((last_ts - first_ts) * 1000, 2)
+                   if (first_ts and last_ts and last_ts > first_ts) else 0),
+        "pp_tok_s": round(_est_prompt_tok / _ttft_s, 2) if _ttft_s > 0 else 0,
+        "tg_tok_s": round(len(chunks) / _gen_s, 2) if _gen_s > 0 else 0,
+    })
+    _remember(clean, reply, chat_id, f"model:{model_file}", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
+    yield {"type": "done", "reply": reply, "source": f"model:{model_file}",
+           "chat_id": chat_id,
+           "model": model_file, "ms": round((time.perf_counter() - t0) * 1000, 2),
+           "stats": _st(), "pp_tok_s": _rich.get("pp_tok_s", 0),
+           "tg_tok_s": _rich.get("tg_tok_s", 0), "rss_mb": _rss_mb() or 0}
+
+
+def _rss_mb() -> float | None:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return None
+
+
+def _system_ram() -> tuple[float | None, float | None]:
+    """Real device RAM: (total_mb, used_mb); either may be None if unknown.
+
+    Linux/Android: /proc/meminfo (used = total - MemAvailable). Windows:
+    GlobalMemoryStatusEx via ctypes. macOS: vm_stat estimate. No guessing —
+    unknown stays None and the UI shows what it can.
+    """
+    total = detect_ram_mb()
+    used = None
+    try:
+        vals: dict[str, float] = {}
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                    vals[parts[0]] = int(parts[1]) / 1024.0
+        if total is None:
+            total = vals.get("MemTotal:")
+        if total and vals.get("MemAvailable:") is not None:
+            used = max(0.0, total - vals["MemAvailable:"])
+    except Exception:
+        pass
+    if used is None and os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemoryStatus()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                total = st.ullTotalPhys / (1024 * 1024)
+                used = (st.ullTotalPhys - st.ullAvailPhys) / (1024 * 1024)
+        except Exception:
+            pass
+    if used is None:
+        try:  # macOS vm_stat (absent elsewhere -> skipped quietly)
+            out = subprocess.run(["vm_stat"], capture_output=True, text=True,
+                                 timeout=5).stdout
+            page = 4096
+            free_pages = inactive = speculative = 0
+            for line in out.splitlines():
+                if "page size of" in line:
+                    page = int(line.split("page size of")[1].split()[0])
+                    continue
+                key, _, rest = line.partition(":")
+                num = rest.strip().rstrip(".")
+                if not num.isdigit():
+                    continue
+                if key.startswith("Pages free"):
+                    free_pages = int(num)
+                elif key.startswith("Pages inactive"):
+                    inactive = int(num)
+                elif key.startswith("Pages speculative"):
+                    speculative = int(num)
+            if total is None:
+                mem = subprocess.run(["sysctl", "-n", "hw.memsize"],
+                                     capture_output=True, text=True, timeout=5).stdout
+                total = int(mem.strip()) / (1024 * 1024)
+            if total and (free_pages or inactive or speculative):
+                used = total - (free_pages + inactive + speculative) * page / (1024 * 1024)
+                used = min(max(used, 0.0), total)
+        except Exception:
+            pass
+    return total, used
+
+
+def _dir_bytes(path: str) -> int:
+    """Total size of all files under a directory (0 when unreadable)."""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _storage_view() -> dict:
+    """Real device storage (ROM/SSD) for the filesystem this app lives on,
+    plus this app's own footprint: models, chat DB, knowledge packs."""
+    probe = MODELS_DIR if os.path.isdir(MODELS_DIR) else BASE_DIR
+    total = used = free = 0
+    try:
+        du = shutil.disk_usage(probe)
+        total, used, free = int(du.total), int(du.used), int(du.free)
+    except OSError:
+        pass
+    try:
+        db_bytes = os.path.getsize(HISTORY_DB)
+    except OSError:
+        db_bytes = 0
+    return {
+        "path": probe,
+        "total_bytes": total,
+        "used_bytes": used,
+        "free_bytes": free,
+        "models_bytes": _dir_bytes(MODELS_DIR),
+        "db_bytes": int(db_bytes),
+        "kb_bytes": _dir_bytes(KB_DIR),
+    }
+
+
+def _models_view() -> list[dict]:
+    ram = detect_ram_mb()
+    rec_id = recommend(ram)["id"] if ram else None
+    installed = {n.lower(): n for n in _installed_files()}
+    out = []
+    for m in MODELS:
+        entry = dict(m)
+        hit = installed.get(m["file"].lower())
+        entry["installed"] = bool(hit)
+        entry["installed_mb"] = round(os.path.getsize(os.path.join(MODELS_DIR, hit)) / 1e6, 1) if hit else None
+        entry["fits"] = fits_ram(m, ram)
+        entry["recommended"] = (m["id"] == rec_id)
+        out.append(entry)
+    for name in _installed_files():
+        if get_model(name) is None:
+            out.append({"id": "custom", "file": name, "name": name, "url": None,
+                        "size_mb": round(os.path.getsize(os.path.join(MODELS_DIR, name)) / 1e6, 1),
+                        "min_ram_mb": 1024, "tag": "Custom", "note": "Downloaded outside the catalog.",
+                        "installed": True,
+                        "installed_mb": round(os.path.getsize(os.path.join(MODELS_DIR, name)) / 1e6, 1),
+                        "fits": True, "recommended": False})
+    return out
+
+
+_llama_version_cache = {"done": False, "value": None}
+
+
+def _llama_version() -> str | None:
+    """First line of `llama-server --version`, cached (None if unavailable)."""
+    if _llama_version_cache["done"]:
+        return _llama_version_cache["value"]
+    binary = _find_llama_bin()
+    if not binary:
+        if _has_llama_cpp():
+            try:
+                from importlib.metadata import version as _pkg_version
+                value = f"in-process (llama-cpp-python {_pkg_version('llama-cpp-python')})"
+            except Exception:
+                value = "in-process (llama-cpp-python)"
+            _llama_version_cache.update({"done": True, "value": value})
+            return value
+        return None
+    value = None
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True,
+                             text=True, timeout=3)
+        lines = (out.stdout or out.stderr or "").strip().splitlines()
+        if lines:
+            value = lines[0].strip()[:80] or None
+    except Exception:
+        value = None
+    _llama_version_cache.update({"done": True, "value": value})
+    return value
+
+
+def delete_model_file(file_value) -> bool:
+    """Remove a downloaded model file from MODELS_DIR (by basename)."""
+    global _selected_file
+    name = os.path.basename(str(file_value or ""))
+    if not name.lower().endswith(".gguf"):
+        return False
+    path = os.path.join(MODELS_DIR, name)
+    if not os.path.isfile(path):
+        return False
+    try:
+        os.remove(path)
+    except OSError:
+        return False
+    if _loaded_file == name:
+        stop_llama()
+    if _selected_file == name:
+        _selected_file = None
+    return True
+
+
+def status_view() -> dict:
+    ram = detect_ram_mb()
+    rec = recommend(ram)
+    stats = _history_stats()
+    rss = _rss_mb()
+    ram_total, ram_used = _system_ram()
+    return {
+        "ok": True,
+        "model_loaded": _loaded_file,
+        "selected": _selected_file,
+        "settings": _settings_view(),
+        "llama_running": bool(_local_llama is not None or (_llama_proc is not None and _llama_proc.poll() is None)),
+        "llama_binary": bool(_find_llama_bin()),
+        "llama_cpp_local": _has_llama_cpp(),
+        "engine": _engine_kind(_has_llama_cpp(), bool(_find_llama_bin())),
+        "llama_version": _llama_version(),
+        "installed": [m["file"] for m in _models_view() if m["installed"]],
+        "ram_mb_detected": round(ram, 0) if ram else None,
+        "ram_total_mb": round(ram_total, 0) if ram_total else None,
+        "ram_used_mb": round(ram_used, 0) if ram_used is not None else None,
+        "storage": _storage_view(),
+        "recommended_model": rec["id"],
+        "server_rss_mb": round(rss, 1) if rss is not None else None,
+        "history_chats": stats["chats"],
+        "history_messages": stats["messages"],
+        "personal_memories": stats["memories"],
+        "kb_facts": _kb_facts_count(),
+        "uptime_s": int(time.time() - BOOT_TIME),
+    }
+
+
+def _start_download(file_value: str, token: str = "") -> dict:
+    entry = get_model(file_value)
+    if entry is None:
+        return {"error": f"unknown model: {file_value}"}
+    with _download_lock:
+        if _download_state["running"]:
+            return {"error": "a download is already running", "state": dict(_download_state)}
+        _download_state.update({"running": True, "file": entry["file"], "done": 0,
+                                "total": entry["size_mb"] * 1_000_000, "error": None})
+
+    def _work():
+        from download_models import download_model
+        try:
+            def _prog(done, total):
+                with _download_lock:
+                    _download_state["done"] = done
+                    if total:
+                        _download_state["total"] = total
+            hdrs = {"Authorization": f"Bearer {token}"} if token else None
+            download_model(entry, MODELS_DIR, progress=_prog, headers=hdrs)
+            global _selected_file
+            _selected_file = entry["file"]
+            stop_llama()
+        except Exception as exc:
+            with _download_lock:
+                _download_state["error"] = str(exc)
+        finally:
+            with _download_lock:
+                _download_state["running"] = False
+
+    threading.Thread(target=_work, daemon=True).start()
+    return {"started": entry["file"], "size_mb": entry["size_mb"]}
+
+
+# ------------------------------------------------------------------- HTTP --
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
-  <title>ARGON-OMEGA | Offline AI</title>
-  <style>
-    :root {
-      --bg-main: #212121;
-      --bg-sidebar: #171717;
-      --bg-surface: #2f2f2f;
-      --bg-surface-hover: #3a3a3a;
-      --border: rgba(255, 255, 255, 0.1);
-      --border-subtle: rgba(255, 255, 255, 0.06);
-      --text: #ececec;
-      --text-muted: #9b9b9b;
-      --accent: #10a37f;
-      --gemini-grad: linear-gradient(135deg, #4285f4, #9b72cb, #d96570);
-      --sidebar-w: 280px;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-
-    body {
-      font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
-      background: var(--bg-main);
-      color: var(--text);
-      height: 100vh;
-      display: flex;
-      overflow: hidden;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 999px; }
-    ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.28); }
-
-    /* Sidebar */
-    .sidebar {
-      width: var(--sidebar-w);
-      background: var(--bg-sidebar);
-      border-right: 1px solid var(--border-subtle);
-      display: flex;
-      flex-direction: column;
-      padding: 12px;
-      gap: 10px;
-      transition: width 0.22s ease, padding 0.22s ease, opacity 0.2s ease;
-      overflow-y: auto;
-      flex-shrink: 0;
-    }
-    .sidebar.collapsed {
-      width: 0;
-      padding: 12px 0;
-      opacity: 0;
-      pointer-events: none;
-      border-right: none;
-    }
-
-    .sidebar-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .btn-new-chat {
-      flex: 1;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      background: transparent;
-      border: 1px solid var(--border);
-      color: var(--text);
-      padding: 9px 12px;
-      border-radius: 10px;
-      font-size: 0.88rem;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background 0.15s;
-    }
-    .btn-new-chat:hover { background: var(--bg-surface); }
-
-    .icon-btn {
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      width: 36px;
-      height: 36px;
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      font-size: 1.1rem;
-      transition: background 0.15s, color 0.15s;
-    }
-    .icon-btn:hover { background: var(--bg-surface); color: var(--text); }
-
-    .sidebar-section-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 6px 8px 2px;
-    }
-    .sidebar-section-title {
-      font-size: 0.72rem;
-      font-weight: 600;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-    .clear-all-btn {
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      font-size: 0.72rem;
-      cursor: pointer;
-      padding: 2px 6px;
-      border-radius: 5px;
-    }
-    .clear-all-btn:hover { background: var(--bg-surface); color: #f87171; }
-
-    .history-list {
-      flex: 1;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      min-height: 80px;
-    }
-    .history-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      font-size: 0.85rem;
-      color: var(--text-muted);
-      cursor: pointer;
-      transition: background 0.15s, color 0.15s;
-    }
-    .history-item-title {
-      flex: 1;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .history-item:hover, .history-item.active {
-      background: var(--bg-surface);
-      color: var(--text);
-    }
-    .history-del-btn {
-      opacity: 0;
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      cursor: pointer;
-      font-size: 0.85rem;
-      padding: 2px 5px;
-      border-radius: 5px;
-      line-height: 1;
-      transition: opacity 0.15s, color 0.15s, background 0.15s;
-    }
-    .history-item:hover .history-del-btn,
-    .history-item.active .history-del-btn {
-      opacity: 1;
-    }
-    .history-del-btn:hover {
-      color: #f87171;
-      background: rgba(239, 68, 68, 0.15);
-    }
-
-    .telemetry-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      border-top: 1px solid var(--border-subtle);
-      padding-top: 10px;
-    }
-
-    .card {
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid var(--border-subtle);
-      border-radius: 10px;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .card-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-    .card-label {
-      font-size: 0.72rem;
-      color: var(--text-muted);
-      font-weight: 500;
-    }
-    .metric {
-      font-size: 0.92rem;
-      font-weight: 600;
-      color: var(--text);
-    }
-    .sub-metric {
-      font-size: 0.72rem;
-      color: var(--text-muted);
-      line-height: 1.35;
-    }
-
-    .progress-bar {
-      width: 100%;
-      height: 5px;
-      background: rgba(255,255,255,0.08);
-      border-radius: 999px;
-      overflow: hidden;
-      margin: 2px 0;
-    }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
-      background: var(--gemini-grad);
-      transition: width 0.3s ease;
-    }
-
-    .badge-guard {
-      font-size: 0.68rem;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(16, 163, 127, 0.15);
-      border: 1px solid rgba(16, 163, 127, 0.4);
-      color: #34d399;
-      font-weight: 600;
-    }
-    .badge-guard.danger {
-      background: rgba(239, 68, 68, 0.15);
-      border-color: rgba(239, 68, 68, 0.4);
-      color: #f87171;
-    }
-
-    .btn-firehose {
-      width: 100%;
-      background: var(--bg-surface);
-      border: 1px solid var(--border);
-      color: var(--text);
-      padding: 8px 10px;
-      border-radius: 8px;
-      font-size: 0.8rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s, border-color 0.15s;
-    }
-    .btn-firehose:hover { background: var(--bg-surface-hover); }
-    .btn-firehose.running {
-      background: rgba(16, 163, 127, 0.18);
-      border-color: var(--accent);
-      color: #34d399;
-    }
-
-    select, input[type="text"], textarea {
-      background: var(--bg-surface);
-      border: 1px solid var(--border);
-      color: var(--text);
-      border-radius: 8px;
-      padding: 7px 10px;
-      font-size: 0.82rem;
-      outline: none;
-      font-family: inherit;
-    }
-    select:focus, input[type="text"]:focus, textarea:focus {
-      border-color: rgba(255,255,255,0.3);
-    }
-
-    .btn-subtle {
-      background: var(--bg-surface);
-      border: 1px solid var(--border);
-      color: var(--text);
-      padding: 6px 10px;
-      border-radius: 8px;
-      font-size: 0.78rem;
-      cursor: pointer;
-      transition: background 0.15s;
-    }
-    .btn-subtle:hover { background: var(--bg-surface-hover); }
-
-    /* Main Area */
-    .main {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      height: 100vh;
-      min-width: 0;
-      position: relative;
-    }
-
-    /* Topbar */
-    .topbar {
-      height: 56px;
-      padding: 0 16px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-shrink: 0;
-    }
-    .topbar-left {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-    .model-pill {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 12px;
-      border-radius: 10px;
-      font-size: 0.95rem;
-      font-weight: 600;
-      color: var(--text);
-      cursor: pointer;
-      transition: background 0.15s;
-    }
-    .model-pill:hover { background: var(--bg-surface); }
-    .model-pill span.tag {
-      font-size: 0.72rem;
-      font-weight: 500;
-      color: var(--text-muted);
-      background: var(--bg-surface);
-      padding: 2px 7px;
-      border-radius: 6px;
-    }
-
-    .tabs {
-      display: flex;
-      gap: 4px;
-      background: var(--bg-sidebar);
-      padding: 4px;
-      border-radius: 10px;
-      border: 1px solid var(--border-subtle);
-    }
-    .tab-btn {
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      padding: 6px 12px;
-      border-radius: 7px;
-      font-size: 0.82rem;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background 0.15s, color 0.15s;
-    }
-    .tab-btn.active {
-      background: var(--bg-surface);
-      color: var(--text);
-    }
-
-    .tab-view {
-      display: none;
-      flex: 1;
-      min-height: 0;
-      flex-direction: column;
-      overflow: hidden;
-    }
-    .tab-view.active { display: flex; }
-
-    /* Chat Stream */
-    .chat-scroll {
-      flex: 1;
-      overflow-y: auto;
-      padding: 20px 16px 32px;
-      display: flex;
-      flex-direction: column;
-    }
-    .chat-container {
-      width: 100%;
-      max-width: 768px;
-      margin: 0 auto;
-      display: flex;
-      flex-direction: column;
-      gap: 24px;
-      flex: 1;
-    }
-
-    /* Welcome Screen */
-    .welcome-screen {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      text-align: center;
-      padding: 40px 16px;
-      gap: 24px;
-    }
-    .welcome-title {
-      font-size: 1.85rem;
-      font-weight: 600;
-      background: var(--gemini-grad);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      letter-spacing: -0.02em;
-    }
-    .welcome-sub {
-      color: var(--text-muted);
-      font-size: 0.92rem;
-      max-width: 480px;
-      margin-top: -14px;
-    }
-    .suggestion-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-      width: 100%;
-      max-width: 620px;
-    }
-    .suggestion-chip {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 14px;
-      padding: 12px 14px;
-      text-align: left;
-      color: var(--text);
-      font-size: 0.85rem;
-      cursor: pointer;
-      transition: background 0.15s, border-color 0.15s;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .suggestion-chip:hover {
-      background: var(--bg-surface-hover);
-      border-color: var(--border);
-    }
-    .suggestion-chip span {
-      font-size: 0.76rem;
-      color: var(--text-muted);
-    }
-
-    /* Messages */
-    .msg-row {
-      display: flex;
-      width: 100%;
-      gap: 14px;
-      animation: fadeIn 0.18s ease-out;
-    }
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(4px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    .msg-row.user {
-      justify-content: flex-end;
-    }
-    .msg-user-wrap {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      max-width: 78%;
-      gap: 4px;
-    }
-    .msg-bubble-user {
-      background: var(--bg-surface);
-      color: var(--text);
-      padding: 11px 16px;
-      border-radius: 20px;
-      font-size: 0.95rem;
-      line-height: 1.55;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .msg-user-actions {
-      display: flex;
-      gap: 6px;
-      opacity: 0;
-      transition: opacity 0.15s;
-    }
-    .msg-row.user:hover .msg-user-actions {
-      opacity: 1;
-    }
-    .msg-action-btn {
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      cursor: pointer;
-      font-size: 0.74rem;
-      padding: 2px 6px;
-      border-radius: 5px;
-    }
-    .msg-action-btn:hover { background: var(--bg-surface); color: var(--text); }
-    .msg-action-btn.del:hover { color: #f87171; background: rgba(239, 68, 68, 0.14); }
-
-    .msg-row.ai {
-      align-items: flex-start;
-    }
-    .ai-avatar {
-      width: 30px;
-      height: 30px;
-      border-radius: 50%;
-      background: var(--gemini-grad);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.9rem;
-      flex-shrink: 0;
-      margin-top: 2px;
-      box-shadow: 0 0 12px rgba(155, 114, 203, 0.25);
-    }
-    .msg-ai-body {
-      flex: 1;
-      min-width: 0;
-      font-size: 0.95rem;
-      line-height: 1.65;
-      color: var(--text);
-    }
-    .msg-ai-content {
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .msg-ai-content pre {
-      background: #141414;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      overflow-x: auto;
-      margin: 10px 0;
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 0.85rem;
-      line-height: 1.5;
-    }
-    .msg-ai-content code {
-      background: rgba(255,255,255,0.08);
-      padding: 2px 5px;
-      border-radius: 5px;
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 0.86em;
-    }
-    .msg-ai-content pre code {
-      background: transparent;
-      padding: 0;
-    }
-    .msg-footer {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-top: 8px;
-      font-size: 0.74rem;
-      color: var(--text-muted);
-    }
-    .copy-btn {
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      cursor: pointer;
-      font-size: 0.74rem;
-      padding: 2px 6px;
-      border-radius: 5px;
-    }
-    .copy-btn:hover { background: var(--bg-surface); color: var(--text); }
-
-    /* Typing dots */
-    .typing-dots {
-      display: inline-flex;
-      gap: 4px;
-      padding: 8px 0;
-    }
-    .typing-dots span {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--text-muted);
-      animation: pulse 1.2s infinite ease-in-out;
-    }
-    .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
-    .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
-    @keyframes pulse {
-      0%, 80%, 100% { opacity: 0.3; transform: scale(0.85); }
-      40% { opacity: 1; transform: scale(1.05); }
-    }
-
-    /* Floating Input Bar */
-    .input-wrapper {
-      padding: 0 16px 16px;
-      flex-shrink: 0;
-    }
-    .input-pill {
-      max-width: 768px;
-      margin: 0 auto;
-      background: var(--bg-surface);
-      border: 1px solid var(--border);
-      border-radius: 24px;
-      padding: 10px 12px 10px 18px;
-      display: flex;
-      align-items: flex-end;
-      gap: 10px;
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-      transition: border-color 0.15s;
-    }
-    .input-pill:focus-within {
-      border-color: rgba(255, 255, 255, 0.25);
-    }
-    .input-pill textarea {
-      flex: 1;
-      background: transparent;
-      border: none;
-      color: var(--text);
-      font-size: 0.95rem;
-      line-height: 1.5;
-      max-height: 180px;
-      resize: none;
-      padding: 4px 0;
-      outline: none;
-    }
-    .send-btn {
-      width: 34px;
-      height: 34px;
-      border-radius: 50%;
-      border: none;
-      background: #ffffff;
-      color: #171717;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      flex-shrink: 0;
-      font-size: 1rem;
-      font-weight: 700;
-      transition: opacity 0.15s, transform 0.1s;
-    }
-    .send-btn:hover { opacity: 0.9; }
-    .send-btn:active { transform: scale(0.95); }
-    .send-btn:disabled {
-      background: rgba(255,255,255,0.2);
-      color: rgba(255,255,255,0.4);
-      cursor: not-allowed;
-    }
-    .disclaimer {
-      text-align: center;
-      font-size: 0.72rem;
-      color: var(--text-muted);
-      margin-top: 8px;
-    }
-
-    .img-toggle-btn {
-      background: transparent;
-      border: 1px solid var(--border);
-      color: var(--text-muted);
-      padding: 6px 11px;
-      border-radius: 16px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: all 0.15s;
-    }
-    .img-toggle-btn:hover { background: var(--bg-surface-hover); color: var(--text); }
-    .img-toggle-btn.active {
-      background: linear-gradient(135deg, #4285f4, #9b72cb);
-      border-color: transparent;
-      color: #ffffff;
-    }
-
-    .chat-image-card {
-      margin-top: 10px;
-      background: #141414;
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 10px;
-      max-width: 440px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .chat-image-card img {
-      width: 100%;
-      border-radius: 10px;
-      display: block;
-      cursor: pointer;
-    }
-    .chat-image-actions {
-      display: flex;
-      gap: 8px;
-    }
-
-    .gallery-container {
-      flex: 1;
-      padding: 20px;
-      overflow-y: auto;
-      max-width: 1100px;
-      width: 100%;
-      margin: 0 auto;
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
-    }
-    .gallery-toolbar {
-      display: flex;
-      gap: 10px;
-      align-items: center;
-    }
-    .gallery-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-      gap: 14px;
-    }
-    .gallery-card {
-      background: var(--bg-sidebar);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .gallery-card img {
-      width: 100%;
-      aspect-ratio: 1 / 1;
-      object-fit: cover;
-      border-radius: 8px;
-      cursor: pointer;
-      background: #0b0f19;
-    }
-    .gallery-prompt {
-      font-size: 0.8rem;
-      color: var(--text);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .lightbox-modal {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.88);
-      z-index: 200;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-    }
-    .lightbox-modal.open { display: flex; }
-    .lightbox-modal img {
-      max-width: 92vw;
-      max-height: 88vh;
-      border-radius: 12px;
-      box-shadow: 0 10px 40px rgba(0,0,0,0.6);
-    }
-
-    /* Image Editor */
-    .editor-container {
-      flex: 1;
-      padding: 20px;
-      overflow-y: auto;
-      max-width: 1100px;
-      width: 100%;
-      margin: 0 auto;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .editor-bar {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-    .quick-edit-row {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .split-wrap {
-      position: relative;
-      width: 100%;
-      max-width: 680px;
-      aspect-ratio: 1 / 1;
-      margin: 0 auto;
-      border-radius: 14px;
-      overflow: hidden;
-      border: 1px solid var(--border);
-      background: #111;
-    }
-    .split-wrap img {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      object-fit: contain;
-      user-select: none;
-    }
-    .split-after {
-      clip-path: inset(0 0 0 50%);
-    }
-    .split-slider {
-      width: 100%;
-      max-width: 680px;
-      margin: 0 auto;
-      display: block;
-    }
-
-    /* Security Lab */
-    .lab-container {
-      flex: 1;
-      padding: 20px;
-      overflow-y: auto;
-      max-width: 1100px;
-      width: 100%;
-      margin: 0 auto;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-      align-content: start;
-    }
-    .lab-panel {
-      background: var(--bg-sidebar);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .lab-panel.full { grid-column: 1 / -1; }
-    .output-pre {
-      background: #111111;
-      border: 1px solid var(--border-subtle);
-      border-radius: 10px;
-      padding: 12px;
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 0.82rem;
-      white-space: pre-wrap;
-      max-height: 260px;
-      overflow-y: auto;
-      color: #d4d4d4;
-    }
-    textarea.code-editor {
-      width: 100%;
-      min-height: 150px;
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 0.85rem;
-      resize: vertical;
-    }
-
-    @media (max-width: 820px) {
-      body { height: 100dvh; }
-      .suggestion-grid, .lab-container { grid-template-columns: 1fr; }
-      .sidebar {
-        position: fixed; left: 0; top: 0; bottom: 0; z-index: 130;
-        width: 82vw; max-width: 300px; box-shadow: 4px 0 24px rgba(0,0,0,0.6);
-        pointer-events: auto;
-      }
-      .sidebar.collapsed { pointer-events: none; }
-      .sidebar.collapsed { transform: translateX(-100%); margin-left: 0 !important; }
-      .topbar { padding: 8px 10px; gap: 6px; flex-wrap: wrap; }
-      .topbar-controls { gap: 6px !important; }
-      .topbar-controls select { max-width: 140px !important; font-size: 0.78rem; }
-      .tabs { width: 100%; overflow-x: auto; display: flex; gap: 6px; padding-bottom: 2px; }
-      .tab-btn { white-space: nowrap; font-size: 0.78rem; padding: 6px 10px; }
-      #matrixCounter { display: none; }
-      .chat-scroll { padding: 12px 10px; }
-      .msg-row.user .msg-bubble-user, .msg-row.ai { max-width: 94%; }
-      .md-content table { display: block; overflow-x: auto; white-space: nowrap; }
-      .md-content pre { overflow-x: auto; max-width: 100%; }
-      .input-bar, .composer-wrap { padding: 8px 10px; }
-      #promptInput { font-size: 16px !important; min-height: 44px; }
-      .icon-btn, button { min-height: 38px; }
-    }
-    .typing-cursor {
-      display: inline-block;
-      animation: blink 0.8s infinite;
-      color: #00ffcc;
-      font-weight: bold;
-      margin-left: 2px;
-    }
-    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
-    .md-content h1 { font-size: 1.55em; font-weight: 800; color: #38bdf8; margin: 10px 0 6px 0; border-bottom: 1px solid rgba(56,189,248,0.25); padding-bottom: 4px; }
-    .md-content h2 { font-size: 1.35em; font-weight: 800; color: #7dd3fc; margin: 9px 0 5px 0; }
-    .md-content h3 { font-size: 1.18em; font-weight: 700; color: #bae6fd; margin: 8px 0 4px 0; }
-    .md-content strong, .md-content b { font-weight: 800; font-size: 1.12em; color: #ffffff; letter-spacing: 0.01em; }
-    .md-content em, .md-content i { font-style: italic; color: #e2e8f0; }
-    .md-content ul, .md-content ol { margin: 6px 0 6px 22px; padding: 0; }
-    .md-content li { margin: 4px 0; line-height: 1.5; }
-    .md-content table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 0.95em; background: rgba(15, 23, 42, 0.6); border-radius: 8px; overflow: hidden; }
-    .md-content th { background: rgba(56, 189, 248, 0.2); color: #38bdf8; font-weight: 800; font-size: 1.05em; text-align: left; padding: 8px 12px; border: 1px solid rgba(255,255,255,0.12); }
-    .md-content td { padding: 7px 12px; border: 1px solid rgba(255,255,255,0.08); }
-    .md-content tr:nth-child(even) td { background: rgba(255,255,255,0.03); }
-    .math-block { display: block; margin: 10px 0; padding: 10px 14px; background: rgba(15, 23, 42, 0.75); border-left: 3px solid #38bdf8; border-radius: 6px; font-family: 'Cambria Math', 'Times New Roman', serif; font-size: 1.08em; color: #e0f2fe; }
-    .math-inline { font-family: 'Cambria Math', 'Times New Roman', serif; font-style: italic; color: #bae6fd; background: rgba(56,189,248,0.1); padding: 1px 5px; border-radius: 4px; }
-    .code-card { margin: 10px 0; border-radius: 10px; overflow: hidden; border: 1px solid rgba(255,255,255,0.12); background: #1e1e1e; box-shadow: 0 4px 16px rgba(0,0,0,0.35); }
-    .code-card-header { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; background: #252526; border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 0.76rem; color: #cbd5e1; gap: 8px; }
-    .code-card-body { display: flex; flex-direction: column; align-items: stretch; width: 100%; padding: 10px 12px; overflow-x: auto; white-space: pre; font-family: 'Consolas', 'Fira Code', monospace; font-size: 0.84rem; line-height: 1.5; color: #d4d4d4; background: #1e1e1e; margin: 0; }
-    .code-line { display: flex; flex-direction: row; width: 100%; min-height: 20px; line-height: 1.5; white-space: pre; gap: 12px; }
-    .code-line-num { color: #858585; user-select: none; min-width: 28px; text-align: right; flex-shrink: 0; }
-    .tok-kw { color: #c586c0; font-weight: 600; }
-    .tok-decl { color: #569cd6; font-weight: 600; }
-    .tok-tag { color: #569cd6; }
-    .tok-attr { color: #9cdcfe; }
-    .tok-sel { color: #d7ba7d; }
-    .tok-fn { color: #dcdcaa; }
-    .tok-obj { color: #4ec9b0; }
-    .tok-str { color: #ce9178; }
-    .tok-num { color: #b5cea8; }
-    .tok-com { color: #6a9955; font-style: italic; }
-    .inline-run-box { padding: 10px 12px; background: #0b1120; border-top: 1px solid rgba(56,189,248,0.25); font-family: monospace; font-size: 0.82rem; color: #e2e8f0; }
-    .inline-run-frame { width: 100%; height: 340px; border: 1px solid rgba(56,189,248,0.3); border-radius: 8px; background: #0f172a; }
-
-    /* ==================================================================
-       ARGON v2 — visual layer: texture, depth, chat UX
-       Appended last so it overrides the base rules above.
-       ================================================================== */
-    :root {
-      --bg-main: #0a0e14;
-      --bg-sidebar: #060a10;
-      --bg-surface: #101722;
-      --bg-surface-hover: #17202c;
-      --border: rgba(148, 163, 184, 0.16);
-      --border-subtle: rgba(148, 163, 184, 0.09);
-      --text: #e9eef6;
-      --text-muted: #8ea1b7;
-      --accent: #10b981;
-      --accent-2: #22d3ee;
-      --accent-3: #8b5cf6;
-      --accent-soft: rgba(16, 185, 129, 0.14);
-      --grad-brand: linear-gradient(135deg, #10b981, #22d3ee 55%, #8b5cf6);
-      --grad-user: linear-gradient(135deg, rgba(16,185,129,.95), rgba(13,148,136,.92));
-      --radius-lg: 20px;
-      --radius: 14px;
-      --radius-sm: 10px;
-      --shadow-1: 0 1px 2px rgba(0,0,0,.45), 0 14px 30px -20px rgba(0,0,0,.9);
-      --shadow-glow: 0 0 0 1px rgba(16,185,129,.28), 0 16px 40px -18px rgba(16,185,129,.42);
-      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
-      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    }
-
-    html, body { height: 100%; }
-    body {
-      font-family: var(--font-sans);
-      color: var(--text);
-      letter-spacing: 0.1px;
-      background:
-        radial-gradient(1100px 760px at 8% -12%, rgba(16,185,129,.13), transparent 62%),
-        radial-gradient(900px 620px at 102% -4%, rgba(34,211,238,.10), transparent 58%),
-        radial-gradient(760px 520px at 50% 118%, rgba(139,92,246,.10), transparent 60%),
-        var(--bg-main);
-      background-attachment: fixed;
-      -webkit-font-smoothing: antialiased;
-      text-rendering: optimizeLegibility;
-    }
-    /* fine grain + vignette so flat panels read as surfaces, not voids */
-    body::before {
-      content: "";
-      position: fixed; inset: 0; z-index: 0; pointer-events: none;
-      opacity: .55; mix-blend-mode: soft-light;
-      background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='180' height='180' filter='url(%23n)' opacity='0.38'/></svg>");
-    }
-    body::after {
-      content: "";
-      position: fixed; inset: 0; z-index: 0; pointer-events: none;
-      background: radial-gradient(120% 90% at 50% 0%, transparent 52%, rgba(2,6,12,.55) 100%);
-    }
-    .main { position: relative; z-index: 1; }
-    /* desktop panel sits above the page grain; the phone drawer overrides both with !important */
-    @media (min-width: 821px) {
-      .sidebar { position: relative; z-index: 1; }
-    }
-
-    ::selection { background: rgba(16,185,129,.32); color: #f8fffb; }
-    * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,.32) transparent; }
-    ::-webkit-scrollbar { width: 10px; height: 10px; }
-    ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb {
-      background: rgba(148,163,184,.26); border-radius: 99px;
-      border: 3px solid transparent; background-clip: content-box;
-    }
-    ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,.45); background-clip: content-box; }
-
-    :focus-visible { outline: 2px solid rgba(34,211,238,.75); outline-offset: 2px; border-radius: 6px; }
-
-    /* ---------------- sidebar ---------------- */
-    .sidebar {
-      width: 272px;
-      background:
-        linear-gradient(180deg, rgba(16,185,129,.045), transparent 22%),
-        #0a0e13;                       /* opaque: no backdrop-filter, so nothing bleeds through */
-      border-right: 1px solid var(--border-subtle);
-      isolation: isolate;              /* keep the page grain/vignette out of this panel */
-      -webkit-font-smoothing: antialiased;
-      letter-spacing: normal;
-      text-rendering: auto;            /* optimizeLegibility shifts glyph spacing at 1x */
-      -webkit-text-size-adjust: 100%;
-    }
-    .sidebar-header { padding: 14px 12px 10px; gap: 8px; align-items: center; }
-    .sidebar-brand {
-      display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
-      font-weight: 800; font-size: .95rem; letter-spacing: .3px;
-    }
-    .sidebar-brand .orb {
-      width: 28px; height: 28px; border-radius: 9px; flex: none;
-      background: var(--grad-brand); display: grid; place-items: center;
-      color: #05100c; font-size: .95rem; font-weight: 900;
-      box-shadow: 0 0 0 1px rgba(255,255,255,.14) inset, 0 8px 20px -10px rgba(16,185,129,.8);
-    }
-    .sidebar-brand .brand-text { display: flex; flex-direction: column; line-height: 1.1; min-width: 0; }
-    .sidebar-brand .brand-text small { color: var(--text-muted); font-size: .62rem; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; }
-
-    .btn-new-chat {
-      background: linear-gradient(180deg, rgba(16,185,129,.16), rgba(16,185,129,.06));
-      border: 1px solid rgba(16,185,129,.35);
-      color: #d8ffee; font-weight: 700; border-radius: 12px;
-      padding: 10px 12px; transition: transform .15s ease, box-shadow .2s ease, background .2s ease;
-    }
-    .btn-new-chat:hover {
-      transform: translateY(-1px);
-      box-shadow: 0 10px 26px -16px rgba(16,185,129,.9);
-      background: linear-gradient(180deg, rgba(16,185,129,.24), rgba(16,185,129,.1));
-    }
-    .btn-new-chat:active { transform: translateY(0) scale(.99); }
-
-    .icon-btn {
-      border-radius: 10px; border: 1px solid transparent; color: var(--text-muted);
-      transition: background .18s ease, color .18s ease, border-color .18s ease;
-    }
-    .icon-btn:hover { background: var(--bg-surface); color: var(--text); border-color: var(--border-subtle); }
-
-    .sidebar-search {
-      margin: 2px 12px 8px; display: flex; align-items: center; gap: 8px;
-      padding: 8px 10px; border-radius: 10px;
-      background: rgba(148,163,184,.06); border: 1px solid var(--border-subtle);
-      transition: border-color .18s ease, background .18s ease;
-    }
-    .sidebar-search:focus-within { border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.06); }
-    .sidebar-search span { font-size: .8rem; color: var(--text-muted); }
-    .sidebar-search input {
-      flex: 1; min-width: 0; background: transparent; border: none; outline: none;
-      color: var(--text); font-size: .82rem; font-family: inherit;
-    }
-
-    .sidebar-section-header { padding: 4px 16px 6px; }
-    .sidebar-section-title {
-      font-size: .66rem; letter-spacing: .16em; text-transform: uppercase;
-      color: var(--text-muted); font-weight: 700;
-    }
-    .clear-all-btn { font-size: .68rem; border-radius: 8px; padding: 3px 8px; }
-    .history-list { padding: 0 10px 10px; gap: 2px; }
-    .history-item {
-      border-radius: 10px; padding: 9px 10px; position: relative;
-      transition: background .16s ease, transform .16s ease;
-    }
-    .history-item:hover { background: var(--bg-surface); transform: translateX(1px); }
-    .history-item.active { background: rgba(16,185,129,.1); }
-    .history-item.active::before {
-      content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px;
-      border-radius: 2px; background: var(--grad-brand);
-    }
-    .history-item-title { font-size: .82rem; color: #cfdae8; }
-    .history-item.active .history-item-title { color: #eafff7; font-weight: 600; }
-    .history-empty {
-      padding: 10px 14px; font-size: .76rem; color: var(--text-muted);
-      line-height: 1.5;
-    }
-
-    .telemetry-stack { padding: 0 12px 14px; gap: 8px; }
-    .card {
-      background: linear-gradient(180deg, rgba(148,163,184,.07), rgba(148,163,184,.03));
-      border: 1px solid var(--border-subtle); border-radius: var(--radius);
-      padding: 11px 12px;                    /* no backdrop-filter: cards sit on an opaque panel */
-    }
-    .card-label { font-size: .66rem; letter-spacing: .12em; text-transform: uppercase; color: var(--text-muted); }
-    .metric { font-variant-numeric: tabular-nums; font-weight: 700; }
-    .progress-bar { height: 6px; border-radius: 99px; background: rgba(148,163,184,.14); overflow: hidden; }
-    .progress-fill { border-radius: 99px; background: var(--grad-brand); transition: width .5s ease; }
-    .sidebar-foot {
-      padding: 10px 16px; border-top: 1px solid var(--border-subtle);
-      display: flex; align-items: center; gap: 8px;
-      font-size: .7rem; color: var(--text-muted);
-    }
-    .sidebar-foot .dot {
-      width: 7px; height: 7px; border-radius: 99px; background: var(--accent);
-      box-shadow: 0 0 0 3px rgba(16,185,129,.18); flex: none;
-    }
-
-    /* ---------------- top bar ---------------- */
-    .main { background: transparent; }
-    .topbar {
-      position: sticky; top: 0; z-index: 20;
-      padding: 10px 16px; gap: 10px;
-      background: rgba(10,14,20,.72);
-      border-bottom: 1px solid var(--border-subtle);
-      backdrop-filter: blur(18px) saturate(130%);
-    }
-    .model-pill {
-      border-radius: 12px; padding: 6px 12px; gap: 8px;
-      border: 1px solid var(--border-subtle);
-      background: linear-gradient(180deg, rgba(148,163,184,.08), rgba(148,163,184,.03));
-      font-weight: 700; letter-spacing: .2px;
-    }
-    .model-pill:hover { border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.08); }
-    .model-pill span.tag {
-      background: var(--grad-brand); color: #04120c; font-weight: 800;
-      border-radius: 99px; padding: 2px 8px; font-size: .62rem; letter-spacing: .04em;
-    }
-    .top-chip {
-      display: inline-flex; align-items: center; gap: 6px;
-      font-size: .7rem; font-weight: 700; padding: 5px 10px; border-radius: 99px;
-      border: 1px solid rgba(251,191,36,.38); background: rgba(251,191,36,.12); color: #fcd34d;
-    }
-    .topbar-controls select, .lab-container select, .gallery-toolbar select {
-      background: rgba(16,23,34,.9); color: var(--text);
-      border: 1px solid var(--border); border-radius: 10px;
-      padding: 6px 9px; font-size: .76rem; font-family: inherit;
-      transition: border-color .18s ease;
-    }
-    .topbar-controls select:hover, select:hover { border-color: rgba(34,211,238,.4); }
-
-    .tabs { gap: 6px; padding: 4px 0 0; border-top: 1px solid var(--border-subtle); margin-top: 4px; }
-    .tab-btn {
-      border-radius: 10px; padding: 7px 12px; font-size: .78rem; font-weight: 600;
-      color: var(--text-muted); background: transparent; border: 1px solid transparent;
-      transition: color .16s ease, background .16s ease, border-color .16s ease;
-    }
-    .tab-btn:hover { color: var(--text); background: rgba(148,163,184,.08); }
-    .tab-btn.active {
-      color: #d9fff1; background: linear-gradient(.0deg, rgba(16,185,129,.16), rgba(16,185,129,.08));
-      border-color: rgba(16,185,129,.4); box-shadow: 0 8px 20px -18px rgba(16,185,129,.9);
-    }
-
-    /* ---------------- chat ---------------- */
-    .chat-scroll { padding: 18px 16px 8px; scroll-behavior: smooth; }
-    .chat-container { max-width: 860px; margin: 0 auto; gap: 18px; }
-
-    .welcome-screen { padding: 6vh 8px 0; gap: 12px; }
-    .welcome-orb {
-      width: 62px; height: 62px; border-radius: 20px; margin: 0 auto 4px;
-      background: var(--grad-brand); display: grid; place-items: center;
-      font-size: 1.7rem; color: #04120c;
-      box-shadow: 0 20px 50px -22px rgba(16,185,129,.9), 0 0 0 1px rgba(255,255,255,.14) inset;
-      animation: aFloat 6s ease-in-out infinite;
-    }
-    @keyframes aFloat { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
-    .welcome-title {
-      font-size: clamp(1.5rem, 3.4vw, 2.15rem); font-weight: 800; letter-spacing: -.6px;
-      background: linear-gradient(100deg, #f4fffb, #a7f3d0 45%, #67e8f9);
-      -webkit-background-clip: text; background-clip: text; color: transparent;
-    }
-    .welcome-sub { color: var(--text-muted); font-size: .88rem; max-width: 560px; }
-    .welcome-badge {
-      display: inline-flex; align-items: center; gap: 7px; margin: 2px auto 0;
-      padding: 5px 12px; border-radius: 99px; font-size: .72rem; font-weight: 600;
-      color: #a7f3d0; background: rgba(16,185,129,.1); border: 1px solid rgba(16,185,129,.28);
-    }
-
-    .suggestion-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; width: 100%; max-width: 700px; }
-    .suggestion-chip {
-      display: flex; align-items: flex-start; gap: 11px; text-align: left;
-      padding: 13px 14px; border-radius: var(--radius);
-      border: 1px solid var(--border-subtle);
-      background: linear-gradient(180deg, rgba(148,163,184,.09), rgba(148,163,184,.035));
-      transition: transform .16s ease, border-color .18s ease, box-shadow .2s ease, background .2s ease;
-    }
-    .suggestion-chip::before {
-      content: attr(data-icon); display: grid; place-items: center;
-      width: 30px; height: 30px; border-radius: 9px; flex: none; font-size: .95rem;
-      background: rgba(16,185,129,.13); border: 1px solid rgba(16,185,129,.26);
-    }
-    .suggestion-chip strong { display: block; font-size: .84rem; color: #e9fbf4; margin-bottom: 2px; }
-    .suggestion-chip span { font-size: .74rem; color: var(--text-muted); }
-    .suggestion-chip:hover {
-      transform: translateY(-2px); border-color: rgba(16,185,129,.4);
-      box-shadow: 0 18px 34px -24px rgba(16,185,129,.85);
-      background: linear-gradient(180deg, rgba(16,185,129,.12), rgba(148,163,184,.04));
-    }
-
-    .msg-row { gap: 12px; padding: 2px 0; animation: msgIn .26s ease both; }
-    @keyframes msgIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-    .msg-row.user { align-items: flex-end; }
-    .msg-bubble-user {
-      background: var(--grad-user); color: #04140e; font-weight: 500;
-      border-radius: 18px 18px 4px 18px; padding: 11px 15px;
-      box-shadow: 0 14px 30px -22px rgba(16,185,129,.95), 0 1px 0 rgba(255,255,255,.14) inset;
-      max-width: min(78%, 620px);
-    }
-    .msg-user-actions { opacity: 0; transition: opacity .18s ease; }
-    .msg-row.user:hover .msg-user-actions, .msg-row.user:focus-within .msg-user-actions { opacity: 1; }
-    .msg-action-btn {
-      border-radius: 8px; font-size: .7rem; padding: 3px 8px;
-      color: var(--text-muted); border: 1px solid transparent;
-      transition: background .16s ease, color .16s ease;
-    }
-    .msg-action-btn:hover { background: rgba(148,163,184,.12); color: var(--text); }
-
-    .ai-avatar {
-      width: 30px; height: 30px; border-radius: 10px; font-size: .85rem;
-      background: var(--grad-brand); color: #04120c; font-weight: 900;
-      box-shadow: 0 0 0 1px rgba(255,255,255,.16) inset, 0 10px 22px -14px rgba(16,185,129,.9);
-      margin-top: 2px;
-    }
-    .msg-ai-body { gap: 8px; max-width: 100%; }
-    .msg-ai-content, .msg-ai-text {
-      font-size: .93rem; line-height: 1.72; color: #dfe8f3;
-      background: linear-gradient(180deg, rgba(148,163,184,.055), rgba(148,163,184,.02));
-      border: 1px solid var(--border-subtle); border-radius: 4px 18px 18px 18px;
-      padding: 13px 16px;
-    }
-    .msg-ai-content p, .msg-ai-text p { margin: 0 0 .65em; }
-    .msg-ai-content p:last-child, .msg-ai-text p:last-child { margin-bottom: 0; }
-    .msg-ai-content h1, .msg-ai-content h2, .msg-ai-content h3, .msg-ai-text h3 {
-      font-size: .98rem; margin: .2em 0 .5em; color: #f2fff9; letter-spacing: -.2px;
-    }
-    .msg-ai-content ul, .msg-ai-content ol { padding-left: 1.15em; margin: .4em 0 .7em; }
-    .msg-ai-content li { margin: .22em 0; }
-    .msg-ai-content blockquote {
-      border-left: 2px solid rgba(16,185,129,.5); margin: .6em 0; padding: .2em 0 .2em .9em;
-      color: var(--text-muted);
-    }
-    .msg-ai-content table { border-collapse: collapse; width: 100%; margin: .6em 0; font-size: .84rem; }
-    .msg-ai-content th, .msg-ai-content td { border: 1px solid var(--border-subtle); padding: 6px 9px; text-align: left; }
-    .msg-ai-content th { background: rgba(148,163,184,.08); font-weight: 700; }
-    .msg-ai-content code:not(pre code) {
-      background: rgba(34,211,238,.1); border: 1px solid rgba(34,211,238,.18);
-      color: #a5f3fc; border-radius: 6px; padding: 1px 5px; font-size: .86em;
-      font-family: var(--font-mono);
-    }
-    .msg-ai-content a { color: #67e8f9; text-decoration: underline; text-underline-offset: 2px; }
-    .muted { color: var(--text-muted); font-size: .78em; }
-
-    .msg-footer { gap: 6px; opacity: .35; transition: opacity .18s ease, transform .18s ease; }
-    .msg-row.ai:hover .msg-footer, .msg-row.ai:focus-within .msg-footer { opacity: 1; }
-    .msg-footer > span:first-child {
-      font-size: .68rem; color: var(--text-muted); font-family: var(--font-mono);
-      letter-spacing: -.1px;
-    }
-    .copy-btn {
-      border-radius: 8px; font-size: .7rem; padding: 3px 9px;
-      border: 1px solid var(--border-subtle); background: rgba(148,163,184,.06);
-      color: var(--text-muted); transition: all .16s ease;
-    }
-    .copy-btn:hover { background: rgba(16,185,129,.14); color: #d9fff1; border-color: rgba(16,185,129,.35); }
-
-    /* code cards */
-    .code-card {
-      border-radius: var(--radius); border: 1px solid rgba(148,163,184,.16);
-      background: linear-gradient(180deg, #0b1220, #080d16);
-      overflow: hidden; margin: .7em 0; box-shadow: var(--shadow-1);
-    }
-    .code-card-header {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 7px 10px; background: rgba(148,163,184,.07);
-      border-bottom: 1px solid var(--border-subtle);
-      font-family: var(--font-mono); font-size: .68rem; letter-spacing: .08em;
-      text-transform: uppercase; color: var(--text-muted);
-    }
-    .code-card-body { padding: 12px 14px; overflow-x: auto; }
-    .code-card-body pre, .code-card pre {
-      margin: 0; background: transparent; border: none; padding: 0;
-      font-family: var(--font-mono); font-size: .82rem; line-height: 1.62;
-    }
-    .code-card .code-status { text-transform: none; letter-spacing: 0; }
-    .typing-cursor { color: var(--accent-2); animation: caret 1s steps(2) infinite; }
-    @keyframes caret { 50% { opacity: 0; } }
-    .typing-dots span { background: var(--accent-2); }
-
-    /* ---------------- composer ---------------- */
-    .input-wrapper { padding: 10px 16px 14px; }
-    .input-wrapper::before {
-      content: ""; position: absolute; left: 0; right: 0; top: -34px; height: 34px;
-      background: linear-gradient(180deg, transparent, rgba(10,14,20,.9));
-      pointer-events: none;
-    }
-    .composer {
-      max-width: 860px; margin: 0 auto; padding: 10px 12px 8px;
-      border-radius: var(--radius-lg);
-      background: linear-gradient(180deg, rgba(22,30,42,.96), rgba(13,19,27,.97));
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-1);
-      transition: border-color .2s ease, box-shadow .24s ease, transform .2s ease;
-    }
-    .composer:focus-within {
-      border-color: rgba(16,185,129,.55);
-      box-shadow: var(--shadow-glow);
-    }
-    .composer-row { display: flex; align-items: flex-end; gap: 8px; }
-    .composer textarea {
-      flex: 1; min-height: 26px; max-height: 220px; resize: none;
-      background: transparent; border: none; outline: none; color: var(--text);
-      font-family: inherit; font-size: .93rem; line-height: 1.6; padding: 6px 2px;
-    }
-    .composer textarea::placeholder { color: #6f8299; }
-    .composer-tools {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-      padding-top: 6px; margin-top: 4px; border-top: 1px solid var(--border-subtle);
-    }
-    .composer-tools .spacer { flex: 1; }
-    .tool-btn {
-      display: inline-flex; align-items: center; gap: 5px;
-      padding: 5px 9px; border-radius: 9px; font-size: .72rem; font-weight: 600;
-      color: var(--text-muted); background: rgba(148,163,184,.07);
-      border: 1px solid var(--border-subtle); cursor: pointer;
-      transition: all .16s ease;
-    }
-    .tool-btn:hover { color: var(--text); background: rgba(148,163,184,.14); transform: translateY(-1px); }
-    .tool-btn.active {
-      color: #d9fff1; border-color: rgba(16,185,129,.45);
-      background: rgba(16,185,129,.16); box-shadow: 0 6px 18px -14px rgba(16,185,129,.9);
-    }
-    .composer-hint {
-      max-width: 860px; margin: 7px auto 0; display: flex; align-items: center;
-      justify-content: space-between; gap: 10px; font-size: .68rem; color: #6f8299;
-    }
-    .composer-hint kbd {
-      font-family: var(--font-mono); font-size: .64rem; padding: 1px 5px;
-      border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px;
-      background: rgba(148,163,184,.08); color: #b9c8d9;
-    }
-    .send-btn {
-      width: 38px; height: 38px; border-radius: 12px; font-size: 1.05rem; font-weight: 800;
-      background: var(--grad-brand); color: #04120c;
-      box-shadow: 0 12px 28px -16px rgba(16,185,129,.95), 0 1px 0 rgba(255,255,255,.22) inset;
-      transition: transform .16s ease, filter .16s ease, opacity .16s ease;
-    }
-    .send-btn:hover:not(:disabled) { transform: translateY(-1px) scale(1.03); filter: brightness(1.06); }
-    .send-btn:active:not(:disabled) { transform: scale(.96); }
-    .send-btn:disabled { opacity: .45; filter: grayscale(.4); cursor: not-allowed; }
-    .send-btn.stopping { background: linear-gradient(135deg, #f87171, #ef4444); color: #1a0505; }
-
-    .demo-banner {
-      max-width: 860px; margin: 0 auto 8px; display: flex; align-items: center; gap: 9px;
-      padding: 8px 12px; border-radius: 12px; font-size: .76rem; line-height: 1.45;
-      color: #fde68a; background: rgba(251,191,36,.09);
-      border: 1px solid rgba(251,191,36,.3);
-    }
-    .demo-banner strong { color: #fcd34d; }
-    .demo-banner button {
-      margin-left: auto; flex: none; font-size: .7rem; font-weight: 700;
-      padding: 4px 10px; border-radius: 8px; cursor: pointer;
-      background: rgba(251,191,36,.16); border: 1px solid rgba(251,191,36,.4); color: #fde68a;
-    }
-    .demo-banner button:hover { background: rgba(251,191,36,.26); }
-
-    /* buttons elsewhere */
-    .btn-subtle {
-      border-radius: 10px; border: 1px solid var(--border); background: rgba(148,163,184,.06);
-      color: #cfdae8; font-size: .76rem; font-weight: 600; padding: 7px 11px;
-      transition: all .16s ease;
-    }
-    .btn-subtle:hover { background: rgba(148,163,184,.14); color: #fff; transform: translateY(-1px); }
-    .btn-firehose {
-      border-radius: 11px; border: 1px solid rgba(16,185,129,.42);
-      background: linear-gradient(135deg, rgba(16,185,129,.95), rgba(13,148,136,.92));
-      color: #04120c; font-weight: 800; letter-spacing: .2px;
-      box-shadow: 0 14px 30px -20px rgba(16,185,129,.95);
-      transition: transform .16s ease, filter .16s ease;
-    }
-    .btn-firehose:hover { transform: translateY(-1px); filter: brightness(1.06); }
-    .lab-panel { border-radius: var(--radius); background: linear-gradient(180deg, rgba(148,163,184,.06), rgba(148,163,184,.02)); border: 1px solid var(--border-subtle); }
-    input[type="text"], input[type="search"], textarea {
-      font-family: inherit; color: var(--text);
-    }
-    .lab-container input[type="text"], .gallery-toolbar input[type="text"] {
-      background: rgba(9,13,19,.85); border: 1px solid var(--border); border-radius: 10px;
-      padding: 8px 11px; font-size: .82rem;
-    }
-    .lab-container input[type="text"]:focus, .gallery-toolbar input[type="text"]:focus {
-      outline: none; border-color: rgba(34,211,238,.5); box-shadow: 0 0 0 3px rgba(34,211,238,.1);
-    }
-
-    /* ---------------- toasts + fab ---------------- */
-    .toast-host {
-      position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
-      z-index: 400; display: flex; flex-direction: column; gap: 8px; align-items: center;
-      pointer-events: none; width: min(92vw, 460px);
-    }
-    .toast {
-      pointer-events: auto; width: 100%;
-      display: flex; align-items: center; gap: 9px;
-      padding: 10px 13px; border-radius: 12px; font-size: .8rem; font-weight: 500;
-      background: rgba(16,23,34,.97); color: #e8f3ff;
-      border: 1px solid var(--border); box-shadow: 0 22px 46px -26px rgba(0,0,0,.95);
-      animation: toastIn .26s cubic-bezier(.2,.9,.3,1.2) both;
-      backdrop-filter: blur(12px);
-    }
-    .toast.ok { border-color: rgba(16,185,129,.5); }
-    .toast.err { border-color: rgba(248,113,113,.55); color: #ffe4e6; }
-    .toast.info { border-color: rgba(34,211,238,.45); }
-    .toast .ico { flex: none; font-size: .95rem; }
-    @keyframes toastIn { from { opacity: 0; transform: translateY(12px) scale(.97); } to { opacity: 1; transform: none; } }
-    .toast.leaving { animation: toastOut .2s ease forwards; }
-    @keyframes toastOut { to { opacity: 0; transform: translateY(8px) scale(.98); } }
-
-    .scroll-fab {
-      position: absolute; right: 22px; bottom: 18px; z-index: 30;
-      width: 40px; height: 40px; border-radius: 50%;
-      display: none; place-items: center; cursor: pointer;
-      color: #d9fff1; font-size: 1rem;
-      background: rgba(16,23,34,.95); border: 1px solid rgba(16,185,129,.4);
-      box-shadow: 0 18px 34px -20px rgba(0,0,0,.95);
-      transition: transform .16s ease, background .16s ease;
-    }
-    .scroll-fab.show { display: grid; }
-    .scroll-fab:hover { transform: translateY(-2px); background: rgba(16,185,129,.2); }
-
-    .sidebar-overlay {
-      position: fixed; inset: 0; z-index: 110; display: none;
-      background: rgba(3,7,12,.66);
-    }
-    .sidebar-overlay.show { display: block; }
-
-    @media (max-width: 820px) {
-      .suggestion-grid { grid-template-columns: 1fr; max-width: 100%; }
-      .chat-container { max-width: 100%; }
-      .msg-bubble-user { max-width: 88%; }
-      .msg-footer { opacity: .8; }
-      .composer-hint .kbd-hint { display: none; }
-      .demo-banner { font-size: .72rem; flex-wrap: wrap; }
-      .scroll-fab { right: 14px; bottom: 12px; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
-      .welcome-orb { animation: none; }
-    }
-
-
-    /* chat shell + misc polish */
-    #tab-chat { position: relative; }
-    .msg-badge {
-      font-family: var(--font-mono); font-size: .67rem; letter-spacing: -.1px;
-      color: var(--text-muted); line-height: 1.35;
-    }
-    .history-del-btn {
-      opacity: 0; border-radius: 7px; transition: opacity .15s ease, background .15s ease, color .15s ease;
-    }
-    .history-item:hover .history-del-btn, .history-item.active .history-del-btn { opacity: 1; }
-    .history-del-btn:hover { background: rgba(248,113,113,.18); color: #fca5a5; }
-    .sub-metric { font-size: .7rem; color: var(--text-muted); }
-    .card-row { align-items: baseline; }
-
-
-    /* models panel */
-    .models-modal {
-      position: fixed; inset: 0; z-index: 500; display: none;
-      align-items: center; justify-content: center; padding: 20px;
-      background: rgba(3,7,12,.78);
-    }
-    .models-modal.open { display: flex; }
-    .models-panel {
-      width: min(760px, 100%); max-height: 86vh; display: flex; flex-direction: column;
-      border-radius: 20px; overflow: hidden;
-      background: linear-gradient(180deg, #101823, #0a0f17);
-      border: 1px solid var(--border);
-      box-shadow: 0 40px 90px -40px rgba(0,0,0,.95);
-      animation: msgIn .22s ease both;
-    }
-    .models-head {
-      display: flex; align-items: flex-start; gap: 12px; padding: 16px 18px 12px;
-      border-bottom: 1px solid var(--border-subtle);
-    }
-    .models-head h2 { font-size: 1rem; margin: 0 0 3px; letter-spacing: -.2px; }
-    .models-head p { margin: 0; font-size: .76rem; color: var(--text-muted); line-height: 1.5; }
-    .models-head .icon-btn { margin-left: auto; }
-    .models-list { padding: 12px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-    .model-row {
-      display: flex; align-items: center; gap: 12px; padding: 11px 12px;
-      border-radius: 12px; border: 1px solid var(--border-subtle);
-      background: rgba(148,163,184,.05);
-    }
-    .model-row .m-name { font-size: .82rem; font-weight: 600; color: #e6eef8; word-break: break-all; }
-    .model-row .m-meta { font-size: .7rem; color: var(--text-muted); margin-top: 2px; }
-    .model-row .m-state { margin-left: auto; flex: none; display: flex; align-items: center; gap: 8px; }
-    .state-pill {
-      font-size: .66rem; font-weight: 700; padding: 3px 8px; border-radius: 99px;
-      border: 1px solid var(--border); color: var(--text-muted); white-space: nowrap;
-    }
-    .state-pill.ready { color: #6ee7b7; border-color: rgba(16,185,129,.45); background: rgba(16,185,129,.12); }
-    .state-pill.downloading { color: #7dd3fc; border-color: rgba(56,189,248,.45); background: rgba(56,189,248,.12); }
-    .state-pill.missing { color: #fcd34d; border-color: rgba(251,191,36,.35); background: rgba(251,191,36,.1); }
-    .model-row button {
-      font-size: .7rem; font-weight: 700; padding: 5px 10px; border-radius: 8px; cursor: pointer;
-      color: #d9fff1; background: rgba(16,185,129,.16); border: 1px solid rgba(16,185,129,.4);
-    }
-    .model-row button:hover { background: rgba(16,185,129,.26); }
-    .model-row button:disabled { opacity: .45; cursor: not-allowed; }
-    .models-empty { padding: 18px; text-align: center; color: var(--text-muted); font-size: .8rem; }
-    .models-foot {
-      display: flex; align-items: center; gap: 10px; justify-content: space-between;
-      padding: 10px 18px; border-top: 1px solid var(--border-subtle);
-      font-size: .72rem; color: var(--text-muted);
-    }
-    .models-foot code { font-family: var(--font-mono); color: #a5f3fc; font-size: .95em; }
-
-    /* composer meta layout */
-    .composer-tools select {
-      background: rgba(9,13,19,.9); border: 1px solid var(--border); border-radius: 9px;
-      padding: 4px 7px; font-size: .72rem; color: var(--text);
-    }
-
-
-    /* ==================================================================
-       ARGON v3 — compact shell, sidebar tools, Arena-style sandbox
-       ================================================================== */
-
-    /* ---------- sidebar: compact controls ---------- */
-    .sidebar .btn-new-chat,
-    .btn-new-chat.compact {
-      margin: 0 12px 10px;
-      height: 32px;
-      padding: 0 10px;
-      font-size: .76rem;
-      font-weight: 700;
-      border-radius: 9px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      width: calc(100% - 24px);
-    }
-    .btn-new-chat.compact span { font-size: .76rem; }
-
-    .history-item {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      padding: 7px 6px 7px 10px;
-    }
-    .history-item-title {
-      flex: 1;
-      min-width: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-size: .8rem;
-    }
-    .history-actions {
-      display: flex;
-      gap: 1px;
-      opacity: 0;
-      transform: translateX(3px);
-      transition: opacity .14s ease, transform .14s ease;
-    }
-    .history-item:hover .history-actions,
-    .history-item.active .history-actions,
-    .history-item:focus-within .history-actions { opacity: 1; transform: none; }
-    .hist-act {
-      width: 24px; height: 24px;
-      display: grid; place-items: center;
-      border: none; border-radius: 7px;
-      background: transparent; color: var(--text-muted);
-      font-size: .74rem; line-height: 1; cursor: pointer;
-      transition: background .14s ease, color .14s ease;
-    }
-    .hist-act:hover { background: rgba(148,163,184,.16); color: #fff; }
-    .hist-act.danger:hover { background: rgba(248,113,113,.18); color: #fca5a5; }
-    .hist-act.ok:hover { background: rgba(16,185,129,.2); color: #6ee7b7; }
-    @media (hover: none) {
-      .history-actions { opacity: .85; transform: none; }
-    }
-
-    .archive-block { margin: 6px 10px 0; padding-top: 6px; border-top: 1px solid var(--border-subtle); }
-    .archive-toggle {
-      display: flex; align-items: center; gap: 6px; width: 100%;
-      padding: 6px 8px; border: none; border-radius: 8px; background: transparent;
-      color: var(--text-muted); font-size: .68rem; font-weight: 700;
-      letter-spacing: .1em; text-transform: uppercase; cursor: pointer;
-    }
-    .archive-toggle:hover { background: rgba(148,163,184,.09); color: var(--text); }
-    .archive-count {
-      background: rgba(148,163,184,.18); border-radius: 99px;
-      padding: 1px 6px; font-size: .62rem; letter-spacing: 0; color: #cfdae8;
-    }
-    .archive-list { display: none; flex-direction: column; gap: 2px; padding: 2px 0 4px; }
-    .archive-list.open { display: flex; }
-    .archive-list .history-item { opacity: .82; }
-    .history-empty { padding: 8px 12px; font-size: .74rem; color: var(--text-muted); line-height: 1.5; }
-
-    .tool-nav {
-      display: flex; flex-direction: column; gap: 1px;
-      margin: 8px 10px 0; padding-top: 8px; border-top: 1px solid var(--border-subtle);
-    }
-    .tool-nav .sidebar-section-title { padding: 0 8px 4px; }
-    .tool-nav-btn {
-      display: flex; align-items: center; gap: 9px;
-      padding: 7px 9px; border-radius: 9px;
-      border: 1px solid transparent; background: transparent;
-      color: #c2d0e0; font-size: .79rem; font-weight: 600;
-      font-family: inherit; text-align: left; cursor: pointer;
-      min-height: 34px;
-      transition: background .15s ease, color .15s ease, border-color .15s ease;
-    }
-    .tool-nav-btn .ico { width: 18px; text-align: center; font-size: .86rem; flex: none; }
-    .tool-nav-btn:hover { background: rgba(148,163,184,.1); color: #fff; }
-    .tool-nav-btn.active {
-      background: rgba(16,185,129,.13);
-      border-color: rgba(16,185,129,.34);
-      color: #dcfff2;
-    }
-    .tool-nav-btn .kbd-mini {
-      margin-left: auto; font-family: var(--font-mono); font-size: .6rem;
-      color: var(--text-muted); opacity: .8;
-    }
-
-    .system-strip {
-      margin: 8px 10px 0; padding: 9px 10px; cursor: pointer;
-      border-radius: 11px; border: 1px solid var(--border-subtle);
-      background: linear-gradient(180deg, rgba(148,163,184,.07), rgba(148,163,184,.03));
-      display: flex; flex-direction: column; gap: 5px;
-      transition: border-color .16s ease, background .16s ease;
-    }
-    .system-strip:hover { border-color: rgba(16,185,129,.3); background: rgba(16,185,129,.06); }
-    .system-strip .ss-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      font-size: .66rem; color: var(--text-muted); letter-spacing: .02em;
-    }
-    .system-strip .ss-row strong { color: #dbe7f3; font-size: .7rem; font-variant-numeric: tabular-nums; }
-    .system-strip .progress-bar { height: 4px; }
-    .system-strip .engine { display: inline-flex; align-items: center; gap: 5px; }
-    .system-strip .engine-dot {
-      width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
-      box-shadow: 0 0 0 3px rgba(16,185,129,.16);
-    }
-    .system-strip .engine-dot.demo { background: #fbbf24; box-shadow: 0 0 0 3px rgba(251,191,36,.16); }
-
-    /* ---------- top bar: one clean row ---------- */
-    .topbar {
-      display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
-      padding: 8px 12px;
-    }
-    .topbar .topbar-spacer { flex: 1; }
-    .topbar .brand-mark {
-      width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center;
-      background: var(--grad-brand); color: #04120c; font-size: .72rem; font-weight: 900;
-    }
-    .model-pill { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; font-size: .8rem; }
-    .model-pill span.tag { background: rgba(16,185,129,.16); color: #8af5cd; border: 1px solid rgba(16,185,129,.32); }
-    .chip-btn {
-      display: inline-flex; align-items: center; gap: 5px;
-      padding: 6px 10px; border-radius: 9px; min-height: 32px;
-      border: 1px solid var(--border-subtle); background: rgba(148,163,184,.07);
-      color: #cfdae8; font-size: .74rem; font-weight: 600; font-family: inherit; cursor: pointer;
-      transition: background .15s ease, border-color .15s ease, color .15s ease;
-    }
-    .chip-btn:hover { background: rgba(148,163,184,.15); color: #fff; border-color: var(--border); }
-    .chip-btn.accent { border-color: rgba(16,185,129,.34); color: #8af5cd; }
-    .chip-btn.on { border-color: rgba(16,185,129,.5); color: #6ee7b7; background: rgba(16,185,129,.12); }
-    #offlineModeBtn { padding: 6px 9px; }
-
-    /* ---------- composer: model picker lives here ---------- */
-    .composer-tools { gap: 5px; }
-    .composer-tools .model-select {
-      max-width: 168px; min-height: 28px;
-      font-size: .7rem; font-weight: 600;
-      padding: 3px 6px; border-radius: 8px;
-      background: rgba(9,13,19,.92);
-      border: 1px solid var(--border-subtle);
-      color: #cfdae8;
-    }
-    .composer-tools .model-select:hover { border-color: rgba(34,211,238,.4); }
-    .composer-tools select { min-height: 28px; }
-    .tool-btn { min-height: 30px; }
-    @media (max-width: 560px) {
-      .composer-tools .t-label { display: none; }
-      .composer-tools .model-select { max-width: 116px; }
-    }
-
-    /* ---------- sandbox: editor + run panel like a hosted playground ---------- */
-    .sandbox-shell {
-      display: flex; flex-direction: column; gap: 10px;
-      width: 100%; max-width: 1400px; margin: 0 auto;
-      padding: 12px; height: 100%; min-height: 0;
-    }
-    .sandbox-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .sandbox-modes {
-      display: inline-flex; gap: 2px; padding: 3px;
-      background: rgba(148,163,184,.09); border: 1px solid var(--border-subtle);
-      border-radius: 10px;
-    }
-    .sandbox-mode {
-      padding: 5px 12px; border: none; border-radius: 8px; cursor: pointer;
-      background: transparent; color: var(--text-muted);
-      font-size: .75rem; font-weight: 700; font-family: inherit;
-      transition: background .15s ease, color .15s ease;
-    }
-    .sandbox-mode:hover { color: var(--text); }
-    .sandbox-mode.active {
-      background: linear-gradient(135deg, rgba(16,185,129,.92), rgba(13,148,136,.88));
-      color: #04120c;
-      box-shadow: 0 6px 16px -12px rgba(16,185,129,.9);
-    }
-    .sandbox-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .sandbox-actions .btn-firehose { padding: 7px 14px; font-size: .78rem; }
-
-    .sandbox-body {
-      display: grid; grid-template-columns: 1.05fr 1fr; gap: 10px;
-      flex: 1; min-height: 0;
-    }
-    .sandbox-pane {
-      display: flex; flex-direction: column; min-height: 300px; overflow: hidden;
-      border: 1px solid var(--border-subtle); border-radius: 14px;
-      background: rgba(9,13,19,.62);
-      box-shadow: var(--shadow-1);
-    }
-    .pane-head {
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-      padding: 6px 10px; min-height: 34px;
-      background: rgba(148,163,184,.06);
-      border-bottom: 1px solid var(--border-subtle);
-      font-size: .68rem; font-weight: 700; letter-spacing: .08em;
-      text-transform: uppercase; color: var(--text-muted);
-    }
-    .pane-head .file {
-      font-family: var(--font-mono); font-size: .74rem; font-weight: 600;
-      letter-spacing: 0; text-transform: none; color: #cfe3f5;
-    }
-    .pane-head .pane-meta { margin-left: auto; font-family: var(--font-mono); font-size: .64rem; letter-spacing: 0; }
-    .editor-wrap { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-    #sandboxLineNums {
-      margin: 0; padding: 10px 8px 10px 10px; text-align: right;
-      color: #46586c; background: rgba(2,6,12,.45);
-      border-right: 1px solid var(--border-subtle);
-      font-family: var(--font-mono); font-size: .78rem; line-height: 1.62;
-      user-select: none; overflow: hidden; min-width: 40px;
-    }
-    #sandboxEditor {
-      flex: 1; min-width: 0; width: 100%;
-      background: transparent; border: none; outline: none; resize: none;
-      padding: 10px 12px; color: #e3ecf7;
-      font-family: var(--font-mono); font-size: .8rem; line-height: 1.62;
-      white-space: pre; overflow: auto; tab-size: 4;
-    }
-    #sandboxEditor::placeholder { color: #5b6d82; }
-    .out-tabs { display: inline-flex; gap: 3px; margin-left: auto; }
-    .out-tab {
-      border: none; background: transparent; cursor: pointer;
-      color: var(--text-muted); font-family: inherit;
-      font-size: .66rem; font-weight: 700; letter-spacing: .04em;
-      padding: 3px 8px; border-radius: 7px; text-transform: none;
-    }
-    .out-tab:hover { color: var(--text); }
-    .out-tab.active { background: rgba(34,211,238,.15); color: #a5f3fc; }
-    .run-status { font-family: var(--font-mono); font-size: .64rem; letter-spacing: 0; text-transform: none; }
-    .run-status.idle { color: var(--text-muted); }
-    .run-status.running { color: #7dd3fc; }
-    .run-status.ok { color: #6ee7b7; }
-    .run-status.err { color: #fca5a5; }
-    #sandboxConsole {
-      flex: 1; min-height: 120px; margin: 0; padding: 10px 12px; overflow: auto;
-      background: transparent; border: none;
-      font-family: var(--font-mono); font-size: .78rem; line-height: 1.6;
-      color: #cfe3f5; white-space: pre-wrap; word-break: break-word;
-    }
-    #sandboxConsole .con-dim { color: #7b8ea3; }
-    #sandboxConsole .con-ok { color: #6ee7b7; }
-    #sandboxConsole .con-err { color: #fca5a5; }
-    #sandboxFrame {
-      flex: 1; width: 100%; min-height: 140px; border: none;
-      background: #fff; display: none;
-    }
-    .term-row {
-      display: flex; align-items: center; gap: 8px;
-      padding: 7px 10px; border-top: 1px solid var(--border-subtle);
-      background: rgba(2,6,12,.5);
-    }
-    .term-row .prompt {
-      font-family: var(--font-mono); font-size: .74rem; color: #34d399; white-space: nowrap;
-    }
-    .term-row input {
-      flex: 1; min-width: 0; background: transparent; border: none; outline: none;
-      color: #e3ecf7; font-family: var(--font-mono); font-size: .78rem;
-    }
-    .sandbox-templates {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-      padding-top: 2px;
-    }
-    .sandbox-templates .tpl-label {
-      font-size: .66rem; text-transform: uppercase; letter-spacing: .1em;
-      color: var(--text-muted); font-weight: 700; margin-right: 2px;
-    }
-    .tpl-chip {
-      display: inline-flex; align-items: center; gap: 5px;
-      padding: 5px 9px; border-radius: 8px; cursor: pointer; min-height: 28px;
-      border: 1px solid var(--border-subtle); background: rgba(148,163,184,.07);
-      color: #c7d5e4; font-family: inherit; font-size: .72rem; font-weight: 600;
-      transition: background .15s ease, border-color .15s ease, transform .15s ease;
-    }
-    .tpl-chip:hover { background: rgba(148,163,184,.15); border-color: var(--border); transform: translateY(-1px); }
-
-    /* ---------- share modal ---------- */
-    .share-body { padding: 12px 18px; display: flex; }
-    #shareText {
-      width: 100%; min-height: 220px; max-height: 46vh; resize: vertical;
-      background: rgba(2,6,12,.65); color: #cfe3f5;
-      border: 1px solid var(--border-subtle); border-radius: 10px;
-      padding: 10px 12px; font-family: var(--font-mono); font-size: .74rem; line-height: 1.55;
-    }
-    .models-foot .foot-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-
-    /* ---------- v3.1 bits ---------- */
-    .sidebar-header {
-      display: flex; align-items: center; justify-content: space-between;
-      gap: 8px; padding: 12px 12px 6px;
-    }
-    .sidebar-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .sidebar-brand .orb { font-size: 1rem; color: #34d399; }
-    .sidebar-brand .brand-text {
-      display: flex; flex-direction: column; min-width: 0;
-      font-size: .78rem; font-weight: 800; letter-spacing: .1em; color: #e6f1ff;
-    }
-    .sidebar-brand .brand-text small {
-      font-size: .58rem; font-weight: 600; letter-spacing: .14em;
-      text-transform: uppercase; color: #64798f;
-    }
-    .sidebar-section-header { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px 4px; }
-    .sidebar-section-title {
-      font-size: .62rem; font-weight: 800; letter-spacing: .16em;
-      text-transform: uppercase; color: #64798f;
-    }
-    .sidebar-foot {
-      display: flex; align-items: center; gap: 6px;
-      padding: 8px 12px 10px; margin-top: auto;
-      font-size: .6rem; color: #5c7085; border-top: 1px solid var(--border-subtle);
-    }
-    .sidebar-foot .dot {
-      width: 6px; height: 6px; border-radius: 50%; background: #22c55e;
-      box-shadow: 0 0 0 3px rgba(34,197,94,.14); flex: none;
-    }
-    .history-item.archived { opacity: .78; }
-    .tpl-hint {
-      font-size: .62rem; font-weight: 800; letter-spacing: .14em;
-      text-transform: uppercase; color: #64798f; margin-right: 2px;
-    }
-    .sandbox-templates { overflow-x: auto; scrollbar-width: thin; }
-    #tab-sandbox { overflow-y: auto; }
-    #tab-sandbox .sandbox-shell { min-height: min(720px, calc(100vh - 140px)); }
-    @media (max-width: 820px) {
-      .sandbox-shell { height: auto; }
-      .sandbox-body { grid-template-columns: 1fr; }
-      .sandbox-pane { min-height: 240px; }
-      #sandboxEditor, #sandboxLineNums { font-size: .74rem; }
-    }
-
-    /* ---------- v3.2 sidebar layout guard ----------
-       The sidebar is a column flex container. Base-theme rules (`.btn-new-chat`,
-       `.history-list` both `flex: 1`) made every section fight for height, so the
-       tool buttons kept their min-height and painted over the New chat row and the
-       chat delete buttons. Only the chat list may grow; everything else is fixed. */
-    .sidebar { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
-    .sidebar > * { flex: 0 0 auto; }
-    .sidebar > .history-list { flex: 1 1 auto; min-height: 54px; max-height: 38vh; }
-    .sidebar > .tool-nav,
-    .sidebar > .system-strip,
-    .sidebar > .archive-block,
-    .sidebar > .sidebar-foot { position: relative; z-index: 1; }
-
-    .sidebar .btn-new-chat.compact {
-      flex: 0 0 auto; width: 100%; height: 32px;
-      margin: 0; align-self: stretch; justify-content: center;
-    }
-    .sidebar .sidebar-search { margin: 0; }
-    .sidebar .sidebar-section-header { padding: 0 2px; }
-    .sidebar .archive-block { margin: 0; }
-    .sidebar .tool-nav { margin: 0; padding-top: 8px; gap: 2px; }
-    .sidebar .tool-nav .sidebar-section-title { padding: 0 8px 2px; }
-    .sidebar .tool-nav-btn {
-      flex: 0 0 auto; min-height: 30px; padding: 5px 8px;
-      font-size: .775rem; gap: 8px;
-    }
-    .sidebar .tool-nav-btn .label {
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    }
-    .sidebar .system-strip { margin: 0; }
-    .sidebar .sidebar-foot { padding: 8px 2px 0; margin-top: 0; }
-    .sidebar .history-item { position: relative; flex: 0 0 auto; }
-    .sidebar .history-actions { flex: 0 0 auto; }
-
-    @media (max-height: 720px) {
-      .sidebar { gap: 7px; padding: 10px; }
-      .sidebar .tool-nav-btn { min-height: 27px; padding: 4px 8px; font-size: .74rem; }
-      .sidebar .tool-nav .sidebar-section-title { display: none; }
-      .sidebar > .history-list { max-height: 26vh; }
-      .sidebar .system-strip { padding: 7px 9px; gap: 4px; }
-    }
-
-    /* ---------- sidebar: tools drawer ---------- */
-    .tools-drawer { margin: 0 8px 6px; }
-    .tools-toggle {
-      display: flex; align-items: center; justify-content: space-between; width: 100%;
-      min-height: 42px; padding: 8px 10px; cursor: pointer;
-      background: rgba(148,163,184,.06); border: 1px solid var(--border-subtle); border-radius: 10px;
-      color: #c9d6e4; font-family: inherit; font-size: .74rem; font-weight: 800;
-      letter-spacing: .08em; text-transform: uppercase;
-      touch-action: manipulation; -webkit-tap-highlight-color: transparent;
-    }
-    .tools-toggle:hover { background: rgba(148,163,184,.12); color: #fff; }
-    .tools-toggle .tt-label { display: inline-flex; align-items: center; gap: 8px; }
-    .tools-caret { transition: transform .18s ease; font-size: .8rem; color: #8fa1b4; }
-    .tools-drawer.closed .tools-caret { transform: rotate(-90deg); }
-    .tools-list {
-      display: flex; flex-direction: column; gap: 2px;
-      padding: 4px 0 2px; overflow: hidden;
-      max-height: 420px; transition: max-height .2s ease, opacity .16s ease;
-    }
-    .tools-drawer.closed .tools-list { max-height: 0; opacity: 0; padding: 0; pointer-events: none; }
-    .tools-item {
-      display: flex; align-items: center; gap: 10px; width: 100%;
-      min-height: 44px; padding: 9px 12px; border-radius: 10px; cursor: pointer;
-      background: transparent; border: 1px solid transparent;
-      color: #c6d4e2; font-family: inherit; font-size: .84rem; font-weight: 600; text-align: left;
-      touch-action: manipulation; -webkit-tap-highlight-color: transparent;
-      transition: background .15s ease, color .15s ease, border-color .15s ease;
-    }
-    .tools-item:hover { background: rgba(148,163,184,.12); color: #fff; }
-    .tools-item.active {
-      background: rgba(16,185,129,.15); border-color: rgba(16,185,129,.38); color: #d8fff3; font-weight: 800;
-    }
-    .tools-item .ti-icon { width: 18px; text-align: center; font-size: .95rem; }
-
-    /* ---------- sidebar: touch sizing ---------- */
-    .sidebar { -webkit-tap-highlight-color: transparent; }
-    .sidebar button,
-    .sidebar .sidebar-search,
-    .sidebar .history-item,
-    .sidebar .archive-toggle { touch-action: manipulation; }
-
-    .sidebar-header { min-height: 52px; }
-    .sidebar-header .icon-btn { width: 40px; height: 40px; font-size: 1.05rem; }
-    .sidebar-brand .brand-text { font-size: 1rem; }
-
-    .sidebar .btn-new-chat,
-    .btn-new-chat.compact {
-      margin: 0 12px 10px;
-      height: auto; min-height: 46px;
-      font-size: .85rem; font-weight: 800;
-    }
-    .sidebar .btn-new-chat span { font-size: .85rem; }
-
-    .sidebar-search {
-      min-height: 44px; padding: 10px 12px; margin: 0 12px 10px;
-      font-size: .9rem;
-    }
-    .sidebar-search span { font-size: 1rem; }
-    .sidebar-search input { font-size: .92rem; }
-
-    .sidebar-section-title { font-size: .68rem; }
-    .clear-all-btn { min-height: 32px; padding: 6px 10px; font-size: .72rem; }
-
-    .history-list { padding: 0 8px 10px; gap: 3px; }
-    .history-item {
-      min-height: 48px; padding: 10px 8px 10px 12px;
-      border-radius: 11px; align-items: center;
-    }
-    .history-item-title { font-size: .85rem; line-height: 1.35; padding: 3px 0; }
-    .history-actions { opacity: .9; transform: none; gap: 2px; }
-    .history-item:hover .history-actions,
-    .history-item.active .history-actions,
-    .history-item:focus-within .history-actions { opacity: 1; transform: none; }
-    .hist-act { width: 34px; height: 34px; font-size: .9rem; border-radius: 9px; }
-
-    .archive-toggle { min-height: 42px; padding: 8px 10px; font-size: .74rem; }
-    .archive-toggle span { font-size: .95rem; }
-    .archive-block { margin: 4px 8px 0; }
-
-    .sidebar-action { min-height: 46px; padding: 10px 12px; font-size: .84rem; }
-    .sidebar-action .sa-icon { font-size: 1.05rem; }
-    .sidebar-action .sa-hint { font-size: .64rem; }
-
-    .system-strip { padding: 11px 12px; min-height: 96px; }
-    .system-strip .ss-row { font-size: .74rem; }
-    .system-strip .progress-bar { height: 7px; }
-    .sidebar-foot { min-height: 40px; font-size: .72rem; }
-
-    /* ---------- touch sizing ---------- */
-    button, .chip-btn, .icon-btn, select, input[type="text"], input[type="search"], textarea {
-      touch-action: manipulation;
-    }
-    button { -webkit-tap-highlight-color: transparent; }
-    body { overscroll-behavior: none; }
-    @media (pointer: coarse) {
-      .icon-btn { width: 42px; height: 42px; }
-      .chip-btn { min-height: 40px; padding: 8px 12px; }
-      .btn-subtle { min-height: 40px; padding: 9px 12px; }
-      .btn-new-chat { min-height: 46px; }
-      .sidebar-search { min-height: 44px; }
-      .history-item { min-height: 44px; padding: 11px 12px; }
-      .sidebar-action { min-height: 44px; }
-      .agent-chip { min-height: 34px; padding: 6px 10px; }
-      .agent-mode { min-height: 38px; }
-      .agent-send { width: 48px; }
-      .t-label { display: none; }
-      .chat-composer textarea, #promptInput, #agentPrompt, .sidebar-search input,
-      input[type="text"], input[type="search"], select { font-size: 16px; }
-      .send-btn { width: 48px; height: 48px; }
-      .composer-row { gap: 8px; }
-    }
-
-    /* ---------- sidebar bottom actions ---------- */
-    .sidebar-actions {
-      display: flex; flex-direction: row; gap: 6px;
-      margin: 6px 8px 0; padding-top: 8px; border-top: 1px solid var(--border-subtle);
-    }
-    .sidebar-actions .sidebar-action { flex: 1 1 0; justify-content: center; gap: 6px; }
-    .sidebar-action {
-      display: flex; align-items: center; gap: 9px; width: 100%;
-      padding: 8px 9px; border-radius: 9px; cursor: pointer;
-      background: transparent; border: 1px solid transparent;
-      color: #c3d2e0; font-family: inherit; font-size: .8rem; font-weight: 700;
-      text-align: left; transition: background .15s ease, color .15s ease;
-    }
-    .sidebar-action:hover { background: rgba(148,163,184,.12); color: #fff; }
-    .sidebar-action .sa-icon { font-size: .95rem; line-height: 1; }
-    .sidebar-action .sa-hint {
-      margin-left: auto; font-size: .62rem; font-weight: 600; color: #7b8b9c;
-      font-family: var(--font-mono);
-    }
-    .sidebar-actions .sa-hint { display: none; }
-
-    /* ---------- settings ---------- */
-    .settings-panel { max-width: 860px; }
-    .settings-panel.wide { max-width: 1040px; height: min(88vh, 820px); }
-    .settings-layout { display: grid; grid-template-columns: 168px 1fr; gap: 14px; min-height: 0; flex: 1; overflow: hidden; }
-    .settings-nav { display: flex; flex-direction: column; gap: 4px; }
-    .settings-tab {
-      text-align: left; padding: 8px 10px; border-radius: 9px; cursor: pointer;
-      background: transparent; border: 1px solid transparent; color: #a7b6c6;
-      font-family: inherit; font-size: .78rem; font-weight: 700;
-    }
-    .settings-tab:hover { background: rgba(148,163,184,.1); color: #fff; }
-    .settings-tab.active { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.4); color: #d5fff2; }
-    .settings-body { min-width: 0; overflow-y: auto; padding-right: 4px; }
-    .settings-pane { display: none; }
-    .settings-pane.active { display: block; }
-    .set-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
-    .set-card {
-      display: flex; flex-direction: column; gap: 3px; padding: 9px 11px;
-      background: rgba(148,163,184,.07); border: 1px solid var(--border-subtle); border-radius: 10px;
-    }
-    .set-card-label { font-size: .64rem; letter-spacing: .08em; text-transform: uppercase; color: #8fa0b3; font-weight: 800; }
-    .set-card-value { font-size: 1.02rem; font-weight: 800; color: #e8f6ff; font-variant-numeric: tabular-nums; }
-    .set-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
-    .set-note { font-size: .72rem; color: #8b9aab; }
-    .set-checks { display: flex; flex-direction: column; gap: 3px; }
-    .set-check {
-      display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 7px;
-      background: rgba(148,163,184,.05); font-size: .74rem; color: #c6d3e1;
-    }
-    .set-check .mark { width: 16px; text-align: center; font-weight: 900; }
-    .set-check.pass .mark { color: #34d399; }
-    .set-check.fail .mark { color: #f87171; }
-    .set-check .prompt { color: #7f8fa1; font-family: var(--font-mono); font-size: .66rem; margin-left: auto; text-align: right; }
-    .set-rows { display: flex; flex-direction: column; gap: 6px; }
-    .set-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 9px; border-radius: 8px; background: rgba(148,163,184,.05); font-size: .76rem; }
-    .set-row span:first-child { color: #93a3b5; }
-    .set-row span:last-child { color: #e6f1fa; font-weight: 700; text-align: right; font-family: var(--font-mono); font-size: .72rem; word-break: break-all; }
-    @media (max-width: 700px) {
-      .settings-layout { grid-template-columns: 1fr; }
-      .settings-nav { flex-direction: row; overflow-x: auto; }
-      .settings-tab { white-space: nowrap; }
-    }
-
-    /* ---------- agent pane (IDE) ---------- */
-    .agent-pane {
-      flex: 1; display: flex; flex-direction: column; gap: 7px;
-      padding: 8px; overflow: hidden; background: #101418;
-    }
-    .agent-modes {
-      display: flex; gap: 2px; padding: 3px; flex: none;
-      background: #161c22; border: 1px solid #2d2d2d; border-radius: 9px;
-    }
-    .agent-mode {
-      flex: 1; padding: 5px 6px; border: none; border-radius: 7px; cursor: pointer;
-      background: transparent; color: #9aa8b8; font-family: inherit;
-      font-size: .69rem; font-weight: 700; white-space: nowrap;
-      transition: background .15s ease, color .15s ease;
-    }
-    .agent-mode:hover { color: #fff; }
-    .agent-mode.active {
-      background: linear-gradient(135deg, rgba(16,185,129,.9), rgba(13,148,136,.86));
-      color: #04120c;
-    }
-    .agent-chips { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
-    .agent-chip {
-      padding: 3px 7px; border-radius: 7px; cursor: pointer; min-height: 24px;
-      border: 1px solid #333c46; background: #171e25; color: #c5d3e2;
-      font-family: inherit; font-size: .67rem; font-weight: 600;
-    }
-    .agent-chip:hover { border-color: #4a5a69; color: #fff; }
-    .agent-transcript {
-      flex: 1; min-height: 0; overflow-y: auto;
-      background: #0b0f13; border: 1px solid #2d2d2d; border-radius: 9px;
-      padding: 8px; font-size: .76rem; color: #dbe6f0;
-    }
-    .agent-empty { color: #7d8b9b; line-height: 1.55; font-size: .73rem; }
-    .agent-plan {
-      font-size: .68rem; color: #8fa2b5; padding: 4px 0 6px;
-      border-bottom: 1px dashed #263038; margin-bottom: 6px;
-    }
-    .agent-step { margin-bottom: 9px; }
-    .agent-step-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .agent-step-title { font-weight: 700; color: #e7f0f8; }
-    .agent-step-icon { opacity: .9; }
-    .agent-status {
-      margin-left: auto; font-size: .6rem; font-weight: 800; letter-spacing: .06em;
-      text-transform: uppercase; padding: 1px 6px; border-radius: 99px;
-      background: rgba(148,163,184,.16); color: #9fb0c2;
-    }
-    .agent-status.applied { background: rgba(16,185,129,.18); color: #6ee7b7; }
-    .agent-status.staged { background: rgba(251,191,36,.18); color: #fcd34d; }
-    .agent-step-path {
-      font-family: var(--font-mono); font-size: .64rem; color: #6f8298;
-      margin: 2px 0 4px; word-break: break-all;
-    }
-    .agent-step-body { line-height: 1.55; color: #cbd7e3; }
-    .agent-step-body h3 { font-size: .82rem; margin: 2px 0 6px; color: #eaf4ff; }
-    .agent-step-body ul { margin: 4px 0 4px 16px; }
-    .agent-step-body li { margin: 2px 0; }
-    .agent-step-body code { background: rgba(148,163,184,.14); padding: 1px 4px; border-radius: 4px; font-size: .92em; }
-    .agent-step-body pre { background: #0f151b; border: 1px solid #263038; border-radius: 7px; padding: 6px 8px; overflow-x: auto; }
-    .agent-step.error .agent-step-title { color: #fca5a5; }
-    .agent-diff {
-      margin: 5px 0 0; padding: 7px 9px; max-height: 190px; overflow: auto;
-      background: #0d1216; border: 1px solid #263038; border-radius: 7px;
-      font-family: var(--font-mono); font-size: .68rem; line-height: 1.45;
-      color: #c3d3e2; white-space: pre;
-    }
-    .agent-review {
-      flex: none; display: none; flex-direction: column; gap: 6px;
-      border: 1px solid rgba(251,191,36,.4); border-radius: 9px;
-      background: rgba(251,191,36,.07); padding: 7px 8px;
-    }
-    .agent-review-head { font-size: .68rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: #fcd34d; }
-    .agent-review-head span { font-weight: 600; letter-spacing: 0; text-transform: none; color: #c9b483; }
-    .agent-review-actions { display: flex; gap: 6px; }
-    .agent-apply, .agent-discard {
-      flex: 1; padding: 6px 8px; border-radius: 7px; cursor: pointer;
-      font-family: inherit; font-size: .72rem; font-weight: 800; border: 1px solid transparent;
-    }
-    .agent-apply { background: #065f46; color: #ecfdf5; border-color: #10b981; }
-    .agent-discard { background: #1b2229; color: #cbd5e1; border-color: #374151; }
-    .agent-apply:hover { filter: brightness(1.12); }
-    .agent-discard:hover { border-color: #6b7280; }
-    .agent-compose { display: flex; gap: 6px; flex: none; align-items: stretch; }
-    .agent-compose textarea {
-      flex: 1; resize: none; min-height: 40px; max-height: 96px;
-      background: #0f151b; color: #e6f0fa; border: 1px solid #2d3945; border-radius: 8px;
-      padding: 7px 9px; font-family: inherit; font-size: .76rem; line-height: 1.45;
-    }
-    .agent-compose textarea:focus { outline: none; border-color: rgba(16,185,129,.6); }
-    .agent-send {
-      width: 42px; border-radius: 8px; cursor: pointer;
-      background: linear-gradient(135deg, #10b981, #0d9488); color: #04120c;
-      border: none; font-size: 1rem; font-weight: 900;
-    }
-    .agent-send:disabled { opacity: .5; cursor: progress; }
-
-    @media (max-width: 900px) {
-      .agent-mode { font-size: .64rem; padding: 5px 3px; }
-      .agent-pane { padding: 6px; }
-    }
-
-    /* ---------- icon-only bottom row + smaller type ---------- */
-    .sidebar-actions .sidebar-action.icon-only {
-      flex: 1 1 0; justify-content: center; min-height: 36px; padding: 4px;
-      font-size: 1.02rem; color: #a9bacb;
-    }
-    .sidebar-actions .sidebar-action.icon-only:hover { color: #fff; background: rgba(148,163,184,.16); }
-    html { font-size: 15px; }
-    .history-item-title, .tools-item, .sidebar-action { letter-spacing: 0; }
-    .set-card-value { font-size: .96rem; }
-    .welcome-sub { font-size: .78rem; }
-
-    /* ---------- compact layout ---------- */
-    :root { --sidebar-w: 248px; }
-    .topbar { padding: 6px 12px; gap: 8px; min-height: 46px; }
-    .topbar .chip-btn { padding: 5px 9px; font-size: .72rem; }
-    .topbar .icon-btn { width: 34px; height: 34px; }
-    .model-pill { padding: 4px 10px; border-radius: 10px; gap: 6px; }
-    .brand-name { font-size: .86rem; }
-    .model-pill .tag { font-size: .54rem; padding: 1px 5px; }
-
-    .sidebar { width: 248px; gap: 6px; padding: 10px 8px; }
-    .sidebar-header { padding: 6px 8px 4px; min-height: 44px; }
-    .sidebar-brand .brand-text { font-size: .9rem; }
-    .sidebar-brand .brand-text small { font-size: .56rem; }
-    .sidebar .btn-new-chat, .btn-new-chat.compact { min-height: 42px; margin: 0 6px 6px; width: calc(100% - 12px); font-size: .8rem; }
-    .sidebar-search { min-height: 40px; margin: 0 6px 6px; padding: 8px 10px; }
-    .sidebar-search input { font-size: .84rem; }
-    .sidebar-section-header { padding: 2px 12px 4px; }
-    .sidebar-section-title { font-size: .6rem; letter-spacing: .12em; }
-    .history-list { padding: 0 6px 6px; gap: 2px; }
-    .history-item { min-height: 44px; padding: 8px 6px 8px 10px; border-radius: 9px; }
-    .history-item-title { font-size: .79rem; }
-    .hist-act { width: 30px; height: 30px; font-size: .82rem; }
-    .tools-drawer { margin: 0 6px 4px; }
-    .tools-toggle { min-height: 38px; padding: 6px 10px; font-size: .66rem; }
-    .tools-item { min-height: 40px; padding: 7px 10px; font-size: .8rem; border-radius: 9px; }
-    .archive-block { margin: 2px 6px 0; }
-    .archive-toggle { min-height: 36px; padding: 6px 10px; font-size: .68rem; }
-    .sidebar-actions { margin: 4px 6px 0; padding-top: 6px; gap: 4px; }
-    .sidebar-action { min-height: 40px; padding: 7px 10px; font-size: .78rem; border-radius: 8px; }
-    .system-strip { margin: 4px 6px 0; padding: 8px 10px; min-height: 70px; gap: 4px; }
-    .system-strip .ss-row { font-size: .68rem; }
-    .system-strip .progress-bar { height: 5px; }
-    .sidebar-foot { min-height: 30px; padding: 6px 8px; font-size: .64rem; }
-
-    .chat-container { max-width: 760px; }
-    .chat-scroll { padding: 14px 16px 6px; }
-    .welcome-title { font-size: 1.5rem; }
-    .welcome-sub { font-size: .82rem; }
-    .input-wrapper { padding: 6px 12px 8px; }
-    .composer { max-width: 760px; padding: 8px 10px 6px; border-radius: 16px; }
-    .composer textarea { font-size: .9rem; }
-    .composer-tools { margin-top: 6px; }
-    .tab-view { padding: 0; }
-    .gallery-container, .lab-container { padding: 12px; gap: 10px; }
-    .card { padding: 10px 11px; }
-
-    .settings-panel { max-width: 780px; border-radius: 16px; }
-    .settings-panel.wide { max-width: 940px; }
-    .models-head { padding: 12px 14px; }
-    .settings-layout { grid-template-columns: 148px 1fr; gap: 10px; }
-    .settings-tab { padding: 7px 9px; font-size: .76rem; }
-    .set-cards { gap: 6px; }
-    .set-card { padding: 8px 10px; }
-
-    /* ---------- pinned sidebar bottom row ----------
-       The chat list is the only scroller in the rail. Settings/Models and the offline note
-       sit at the bottom for good, so adding chats, filtering or opening the tools drawer
-       never nudges them. */
-    .sidebar { display: flex; flex-direction: column; overflow: hidden; overscroll-behavior: contain; }
-    .sidebar > .history-list {
-      flex: 1 1 auto; min-height: 56px; max-height: none;
-      overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
-    }
-    .sidebar > .sidebar-actions { flex: 0 0 auto; margin-top: auto; position: relative; z-index: 2; }
-    .sidebar > .sidebar-foot { flex: 0 0 auto; position: relative; z-index: 2; }
-    .sidebar > .archive-block { flex: 0 0 auto; max-height: 32vh; overflow-y: auto; }
-    @media (max-height: 520px) {
-      /* very short windows: fall back to scrolling the whole rail, never clip it */
-      .sidebar { overflow-y: auto; }
-      .sidebar > .history-list { max-height: 40vh; }
-    }
-
-    /* ---------- settings: small tab strip on top, panes stacked vertically ----------
-       The section list is a compact horizontal row of chips; everything under it is one
-       full-width vertical stack (benchmark cards, actions, checks, security panels). */
-    .settings-layout {
-      display: flex; flex-direction: column; gap: 8px;
-      min-height: 0; flex: 1 1 auto; overflow: hidden;
-    }
-    .settings-nav {
-      display: flex; flex-direction: row; align-items: center; gap: 4px;
-      flex: 0 0 auto; padding: 0 0 6px; margin: 0;
-      border-bottom: 1px solid var(--border-subtle);
-      overflow-x: auto; overflow-y: hidden;
-    }
-    .settings-nav::-webkit-scrollbar { height: 0; }
-    .settings-tab {
-      flex: 0 0 auto; text-align: center; white-space: nowrap;
-      padding: 4px 9px; border-radius: 8px; font-size: .68rem;
-    }
-    .settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 2px; }
-
-    .settings-pane.active { display: flex; flex-direction: column; gap: 8px; }
-    .settings-pane .set-cards { display: flex; flex-direction: column; gap: 5px; margin: 0; }
-    .settings-pane .set-card {
-      flex-direction: row; align-items: baseline; justify-content: space-between;
-      gap: 10px; padding: 6px 10px; border-radius: 8px;
-    }
-    .settings-pane .set-card-label { font-size: .6rem; }
-    .settings-pane .set-card-value { font-size: .86rem; }
-    .settings-pane .set-actions { flex-direction: column; align-items: stretch; gap: 5px; margin: 0; }
-    .settings-pane .set-actions .btn-subtle {
-      width: 100%; justify-content: center; min-height: 32px; text-align: center;
-    }
-    .settings-pane .set-check { flex-wrap: wrap; gap: 3px 8px; }
-    .settings-pane .set-check .prompt { margin-left: 0; width: 100%; text-align: left; }
-    #setPane-security .lab-container {
-      display: flex; flex-direction: column; gap: 8px;
-      padding: 0; max-width: none; overflow: visible; margin: 0;
-    }
-    #setPane-security .lab-panel { padding: 10px; }
-    #setPane-security .output-pre { max-height: 170px; }
-    .settings-panel.wide { max-width: 780px; height: auto; }
-
-    /* models window: same stacked idea — pill and button drop below the name */
-    .models-panel .models-head { flex-wrap: wrap; }
-    .models-panel .model-row { flex-wrap: wrap; gap: 6px 10px; }
-    .models-panel .model-row .m-state { margin-left: 0; width: 100%; justify-content: space-between; }
-
-    /* ---------- sidebar: only the chat list scrolls ----------
-       A scrolled rail pushes the brand, New chat and the field row out of view, which makes the
-       panel look like it jumped. Contain every inner scroller instead of chaining outwards. */
-    .sidebar, .sidebar * { overscroll-behavior: contain; }
-    html { scroll-behavior: auto; }
-    .sidebar-search, .sidebar .btn-new-chat, .sidebar-header, .sidebar-actions,
-    .sidebar-foot, .archive-toggle { scroll-margin: 0; }
-
-    /* ---------- search chats row (between Tools and Recent chats) ---------- */
-    .sidebar-search.search-row {
-      display: flex; align-items: center; gap: 8px; width: auto;
-      min-height: 36px; margin: 0 6px 2px; padding: 6px 10px;
-      background: rgba(148,163,184,.06); border: 1px solid var(--border-subtle);
-      border-radius: 10px; cursor: text; text-align: left;
-      color: #8fa0b3; font-family: inherit; font-size: .76rem; font-weight: 600;
-      touch-action: manipulation;
-    }
-    .sidebar-search.search-row:hover { background: rgba(148,163,184,.12); color: #e8f6ff; }
-    .search-row-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .sidebar-search.search-field { min-height: 36px; margin: 0 6px 2px; padding: 6px 10px; }
-
-    /* ---------- every device: phone drawer ⇄ desktop panel ----------
-       A phone must never inherit the desktop collapsed state (`width:0; opacity:0`), which
-       used to hide the whole rail while its overlay still ate taps; and a desktop must
-       never inherit the drawer's `translateX(-100%)`. These rules are the last word. */
-    @supports (height: 100dvh) {
-      body { height: 100dvh; min-height: 100dvh; }
-      .main { height: 100%; }
-    }
-    html, body { max-width: 100%; overflow-x: hidden; }
-    .main, .tab-view { min-width: 0; }
-    img, video, canvas { max-width: 100%; height: auto; }
-    .sidebar:not(.collapsed) {
-      opacity: 1; transform: none; margin-left: 0; pointer-events: auto; visibility: visible;
-    }
-    .sidebar-foot { padding-bottom: max(4px, env(safe-area-inset-bottom)); }
-    .sidebar-header { padding-top: max(6px, env(safe-area-inset-top)); }
-    /* iOS zooms the page when a sub-16px field gets focus */
-    @media (pointer: coarse) and (max-width: 900px) {
-      .sidebar-search input, #cveQuery, .topbar-controls input, .gallery-toolbar input { font-size: 16px; }
-    }
-    /* phones held sideways: the drawer must not cover the whole page */
-    @media (max-width: 820px) and (max-height: 500px) {
-      .sidebar { width: min(74vw, 300px) !important; }
-      .sidebar-header { min-height: 36px; padding: 4px 8px; }
-      .sidebar .btn-new-chat, .btn-new-chat.compact { min-height: 36px; margin-bottom: 4px; }
-      .sidebar-search.search-row, .sidebar-search.search-field { min-height: 34px; }
-      .history-item { min-height: 38px; padding: 6px 8px; }
-      .topbar { min-height: 40px; padding: 4px 8px; }
-      .composer-tools { flex-wrap: nowrap; overflow-x: auto; }
-      .welcome-screen { padding: 12px 6px; gap: 8px; }
-      .suggestion-grid { gap: 6px; }
-      .models-panel { max-height: 96vh; }
-      .models-head { padding: 10px 12px 8px; }
-    }
-    /* very narrow phones (SE/mini/fold-cover) */
-    @media (max-width: 380px) {
-      .sidebar { padding: 8px 6px; }
-      .sidebar-actions .sidebar-action.icon-only { min-height: 34px; font-size: .95rem; }
-      .sidebar-search.search-row, .sidebar-search.search-field { margin: 0 4px 2px; }
-      .topbar .brand-name { display: none; }
-      .send-btn { width: 34px; height: 34px; }
-      .settings-tab { padding: 4px 7px; font-size: .64rem; }
-    }
-    /* tablets and small laptops: give the page more room, keep the rail comfortable */
-    @media (min-width: 821px) and (max-width: 1100px) {
-      :root { --sidebar-w: 226px; }
-      .sidebar { width: 226px; }
-      .settings-panel { max-width: 100%; }
-      .models-panel { width: min(680px, 100%); }
-    }
-    /* fine-pointer desktops: plenty of height, nothing clipped */
-    @media (min-width: 821px) and (min-height: 900px) {
-      .sidebar > .history-list { min-height: 120px; }
-    }
-
-    /* ---------- mobile drawer (last word: it must win over the desktop panel rules) ---------- */
-    @media (max-width: 820px) {
-      .sidebar {
-        position: fixed !important; top: 0; bottom: 0; left: 0;
-        width: min(86vw, 320px) !important; max-width: 320px;
-        z-index: 130 !important; pointer-events: auto;
-        box-shadow: 4px 0 24px rgba(0,0,0,.6);
-      }
-      .sidebar.collapsed { transform: translateX(-100%); pointer-events: none; }
-      .sidebar-overlay { z-index: 120; }
-      body.sidebar-open { overflow: hidden; }
-    }
-
-    /* ---------- mobile ---------- */
-    @media (max-width: 900px) {
-      .sandbox-body { grid-template-columns: 1fr; }
-      .sandbox-pane { min-height: 240px; }
-      .sandbox-shell { padding: 10px; }
-    }
-    @media (max-width: 820px) {
-      .topbar { padding: 7px 10px; gap: 6px; }
-      .topbar .brand-name { display: none; }
-      .chip-btn { padding: 6px 8px; font-size: .72rem; }
-      .chip-btn .t-label { display: none; }
-      .topbar .brand-name { display: none; }
-      .sidebar { width: min(86vw, 320px); }
-      .chat-scroll { padding: 12px 10px 6px; }
-      .input-wrapper { padding: 8px 10px max(12px, env(safe-area-inset-bottom)); }
-      .composer { padding: 9px 10px 7px; border-radius: 16px; }
-      .composer textarea { font-size: .9rem; }
-      .composer-hint { font-size: .64rem; }
-      .suggestion-grid { grid-template-columns: 1fr; }
-      .tool-nav-btn { min-height: 38px; }
-      .btn-new-chat.compact { height: 34px; }
-      .models-panel { max-height: 92vh; }
-      .models-head { flex-wrap: wrap; }
-      .models-foot { flex-wrap: wrap; gap: 8px; }
-    }
-    @media (max-width: 480px) {
-      .top-chip { display: none !important; }
-      .model-pill span:not(.brand-mark) { font-size: .74rem; }
-      .send-btn { width: 36px; height: 36px; }
-      .pane-head .pane-meta { display: none; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Saathi Pal — offline AI chat</title>
+<link rel="icon" type="image/png" href="/assets/buddy-logo-48.png">
+<style>
+  *{box-sizing:border-box} html{font-size:16px}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#141414;color:#eee;height:100dvh;display:flex}
+  button{font:inherit;cursor:pointer;border:0;border-radius:.6rem;background:#10a37f;color:#fff;min-height:44px;padding:.55rem .9rem}
+  button.ghost{background:#2a2a2a;color:#ddd}
+  button.icon-btn{min-width:44px;padding:.4rem .6rem;font-size:1.05rem}
+  /* ------- sidebar ------- */
+  #sidebar{width:288px;min-width:288px;background:#000000;border-right:1px solid #262626;display:flex;flex-direction:column;height:100dvh;z-index:40;transition:margin-left .25s ease}
+  .side-top{display:flex;align-items:center;gap:.5rem;padding:.7rem .8rem .3rem}
+  .brand{font-weight:700;font-size:1.05rem} .brand span{color:#10a37f}
+  .brand-logo{width:22px;height:22px;border-radius:6px;vertical-align:-4px;margin-right:2px}
+  #drawerClose{display:none;margin-left:auto}
+  .new-chat{margin:.55rem .8rem .4rem;min-height:48px;font-weight:600}
+  /* sidebar "All chats" section: New chat on top, inline search under it */
+  .chats-section{display:flex;flex-direction:column;flex:1;min-height:0}
+  .chats-label{padding:.8rem .95rem .3rem}
+  #newChatBtn{display:flex;align-items:center;justify-content:center;gap:.5rem;margin:.2rem .8rem .55rem;min-height:48px;font-weight:600}
+  #newChatBtn .svg-ico{vertical-align:0}
+  .side-search{display:flex;align-items:center;gap:.5rem;margin:0 .8rem .3rem;background:#161616;border:1px solid #2c2c2c;border-radius:.8rem;padding:.55rem .65rem;color:#8a8a8a}
+  .side-search:focus-within{border-color:#33503f;color:#9fe8c8}
+  .side-search .svg-ico{width:18px;height:18px}
+  .side-search input{flex:1;background:none;border:none;color:#eee;font-size:.95rem;outline:none;min-width:0;font-family:inherit;padding:0;min-height:0}
+  .side-search input::-webkit-search-cancel-button{display:none}
+  #searchClearBtn{background:none;border:none;color:#999;min-height:0;padding:.15rem .2rem;cursor:pointer;display:none;align-items:center}
+  #searchClearBtn.show{display:inline-flex}
+  #searchClearBtn .svg-ico{width:16px;height:16px}
+  .search-hint-line{color:#777;font-size:.75rem;padding:.1rem 1rem .25rem}
+  .search-hint-line:empty{display:none}
+  .side-label{padding:.95rem .55rem .35rem;font-size:.68rem;font-weight:600;letter-spacing:.1em;color:#7d7d7d;text-transform:uppercase}
+  .side-list{flex:1;overflow-y:auto;padding:0 .5rem .6rem;min-height:0;scrollbar-width:thin;scrollbar-color:#000 transparent}
+  .side-list::-webkit-scrollbar{width:6px}
+  .side-list::-webkit-scrollbar-track{background:transparent}
+  .side-list::-webkit-scrollbar-thumb{background:#000;border:1px solid #2c2c2c;border-radius:99px}
+  .side-list::-webkit-scrollbar-thumb:hover{background:#2c2c2c}
+  #chatBox::-webkit-scrollbar,.page::-webkit-scrollbar{width:8px}
+  #chatBox::-webkit-scrollbar-track,.page::-webkit-scrollbar-track{background:transparent}
+  #chatBox::-webkit-scrollbar-thumb,.page::-webkit-scrollbar-thumb{background:#000;border-radius:99px}
+  .side-empty{color:#888;font-size:.85rem;padding:.5rem .3rem;line-height:1.4}
+  .chat-row{display:flex;align-items:center;gap:.45rem;background:transparent;border:1px solid transparent;border-radius:.55rem;padding:.38rem .5rem;margin:.06rem 0}
+  .chat-row:hover{background:#1a1a1a}
+  .chat-row.active{background:#262626;border-color:transparent}
+  .chat-row .open{flex:1;background:none;color:#ececec;text-align:left;padding:.1rem .15rem;min-height:0;border-radius:0;overflow:hidden;font-size:.88rem;min-width:0}
+  .chat-row .open b{display:block;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .chat-ico{flex:none;font-size:.75rem;color:#8f8f8f;width:1rem;text-align:center}
+  .del-btn{background:#3a2727;color:#fca5a5;min-height:42px;padding:.3rem .6rem}
+  .side-bottom{border-top:1px solid #2c2c2c;padding:.7rem .8rem calc(.7rem + env(safe-area-inset-bottom))}
+  .usage{background:#1f1f1f;border:1px solid #333;border-radius:.8rem;padding:.6rem .7rem;margin-bottom:.65rem}
+  .usage-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;width:100%;background:none;border:none;color:#9fe8c8;font-size:.78rem;font-weight:700;padding:0;min-height:0;cursor:pointer;text-align:left}
+  .usage-head .chev{transition:transform .2s ease;color:#9fe8c8}
+  .usage-head.open .chev{transform:rotate(180deg)}
+  .usage-body{margin-top:.4rem}
+  .usage .row{display:flex;justify-content:space-between;gap:.6rem;font-size:.8rem;color:#aaa;padding:.12rem 0}
+  .usage .row b{color:#eee;font-weight:600;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
+  .ram-bar{height:8px;background:#333;border-radius:99px;margin-top:.45rem;overflow:hidden}
+  #ramBarFill{height:100%;width:0;background:#10a37f;border-radius:99px;transition:width .4s}
+  #storageFill{height:100%;width:0;background:#3b82f6;border-radius:99px;transition:width .4s}
+  .msg a{color:#7dd3fc}
+  #micBtn{background:#1d1d1d;border:1px solid #1d1d1d;color:#eee;border-radius:.7rem;min-width:44px;font-size:1.05rem;cursor:pointer}
+  #micBtn:hover{background:#2c2c2c}
+  #micBtn:not(.listening){filter:grayscale(1)}   /* typing-box icons: plain monochrome */
+  .msg-actions{display:flex;gap:.15rem;margin-top:.3rem;flex-wrap:wrap;align-items:center}
+  .msg-actions button{background:transparent;border:none;color:#6e6e6e;border-radius:.5rem;padding:.18rem .38rem;font-size:.85rem;line-height:1.2;cursor:pointer}
+  .msg-actions button:hover{background:rgba(255,255,255,.12);color:#fff}
+  .edit-box{width:100%;background:#161616;border:1px solid #444;border-radius:.6rem;color:#eee;padding:.5rem .6rem;font:inherit;resize:vertical}
+  .chat-menu{position:fixed;z-index:80;background:#1f1f1f;border:1px solid #3a3a3a;border-radius:.7rem;padding:.3rem;min-width:196px;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+  .chat-menu.hidden{display:none}
+  .chat-menu button{display:block;width:100%;text-align:left;background:none;border:none;color:#eee;padding:.52rem .6rem;border-radius:.45rem;font-size:.9rem;cursor:pointer}
+  .chat-menu button:hover{background:#2c2c2c}
+  .chat-menu button.danger{color:#fca5a5}
+  .msg-menu{position:fixed;z-index:90;background:#1f1f1f;border:1px solid #3a3a3a;border-radius:.7rem;padding:.3rem;min-width:220px;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+  .msg-menu button{display:flex;align-items:center;gap:.5rem;width:100%;text-align:left;background:none;border:none;color:#eee;padding:.52rem .6rem;border-radius:.45rem;font-size:.9rem;cursor:pointer}
+  .msg-menu button:hover{background:#2c2c2c}
+  .msg-menu button.danger{color:#fca5a5}
+  .msg-menu .chev{margin-left:auto;color:#888}
+  .regen-sub{margin:.15rem 0 .3rem 1.4rem;border-left:2px solid #333;padding-left:.4rem}
+  .regen-sub.hidden{display:none}
+  .regen-sub button{font-size:.84rem;color:#ccc}
+  .msg-actions .rep-flag{color:#e0a800;font-size:.8rem;padding:.18rem .38rem}
+  .msg-stats{font-size:.72rem;color:#777;padding:0 .3rem;white-space:nowrap;align-self:center}
+  .chat-row.unread .open b{font-weight:800}
+  .unread-dot{flex:none;display:inline-block;width:8px;height:8px;border-radius:50%;background:#3b82f6;margin:0 .15rem}
+  .menu-btn{opacity:0;transition:opacity .15s}
+  .chat-row:hover .menu-btn,.chat-row:focus-within .menu-btn{opacity:1}
+  @media (hover:none){ .menu-btn{opacity:.55} }
+  .menu-btn{background:none;border:none;color:#aaa;font-size:1.1rem;line-height:1;padding:.2rem .4rem;cursor:pointer;border-radius:.4rem}
+  .menu-btn:hover{color:#fff;background:#2c2c2c}
+  .rename-input{flex:1;background:#111;color:#eee;border:1px solid #10a37f;border-radius:.4rem;padding:.3rem .45rem;font-size:.92rem;min-width:0}
+  #micBtn.listening{background:#b91c1c;color:#fff;animation:micpulse 1s infinite}
+  @keyframes micpulse{50%{opacity:.55}}
+  .toast{position:fixed;left:50%;bottom:86px;transform:translateX(-50%);background:#111827;border:1px solid #10a37f;color:#eee;padding:.5rem .9rem;border-radius:.6rem;z-index:90;font-size:.88rem;opacity:0;pointer-events:none;transition:opacity .25s;max-width:90vw;text-align:center}
+  .toast.show{opacity:1}
+  #sbToggle{display:none}
+  @media (min-width:820px){ body.sb-collapsed #sidebar{margin-left:-288px} #sbToggle{display:inline-flex} }
+  .side-nav{display:flex;flex-direction:column;gap:.35rem}
+  .nav-btn{display:flex;align-items:center;background:transparent;color:#ddd;text-align:left;min-height:48px;border:1px solid transparent;border-radius:.6rem;padding:.55rem .9rem;text-decoration:none;font:inherit}
+  .nav-btn.active{background:#263029;color:#9fe8c8;border-color:#33503f}
+  #scrim{display:none}
+  /* ------- main / views ------- */
+  #main{flex:1;display:flex;flex-direction:column;min-width:0;height:100dvh}
+  #topbar{display:flex;align-items:center;gap:.5rem;padding:.6rem .8rem;background:#1d1d1d;border-bottom:1px solid #2c2c2c}
+  #drawerBtn{display:none}
+  .pill{margin-left:auto;font-size:.78rem;background:#263029;color:#9fe8c8;border-radius:999px;padding:.35rem .65rem;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #modelPill{cursor:pointer;border:1px solid #33503f;font-family:inherit}
+  #modelPill:hover{background:#2e4238}
+  .view{flex:1;min-height:0;display:flex;flex-direction:column}
+  .hidden{display:none!important}
+  #chatBox{flex:1;overflow-y:auto;padding:.9rem .8rem 1.2rem;display:flex;flex-direction:column;gap:.7rem;max-width:760px;width:100%;margin:0 auto;scrollbar-width:thin;scrollbar-color:#000 transparent}
+  .msg{max-width:88%;padding:.65rem .8rem;border-radius:1rem;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+  .msg.user{align-self:flex-end;background:transparent;color:#eee;border-bottom-right-radius:.25rem}
+  .msg.ai{align-self:flex-start;background:transparent;color:#eee;border-bottom-left-radius:.25rem}
+  .meta{font-size:.72rem;color:#888;margin-top:.3rem}
+  .welcome{text-align:center;color:#bbb;margin:auto 0;padding:1rem}
+  .welcome .orb{font-size:2.6rem;color:#10a37f}
+  .chips{display:flex;gap:.45rem;flex-wrap:wrap;justify-content:center;margin-top:1rem}
+  .chip{background:#262626;color:#ddd;border:1px solid #3a3a3a;min-height:40px}
+  #composer{display:flex;flex-direction:column;gap:.35rem;padding:.55rem .8rem calc(.55rem + env(safe-area-inset-bottom));background:#1d1d1d;border-top:1px solid #2c2c2c}
+  #promptInput{flex:1;font-size:16px;line-height:1.4;background:#262626;color:#eee;border:1px solid #3a3a3a;border-radius:.7rem;padding:.65rem .8rem;min-height:48px;max-height:120px;resize:none;font-family:inherit}
+  #sendBtn{min-width:52px;font-size:1.15rem;background:#1d1d1d;color:#eee;border:1px solid #1d1d1d}
+  #sendBtn.stop{background:#2e2e2e}
+  .page{overflow-y:auto;padding:1rem;max-width:760px;width:100%;margin:0 auto;scrollbar-width:thin;scrollbar-color:#000 transparent}
+  .page h2{margin:.2rem 0 .4rem;font-size:1.3rem}
+  .muted{color:#999;line-height:1.5;font-size:.92rem}
+  .card{background:#202020;border:1px solid #333;border-radius:.9rem;padding:.9rem;margin:.8rem 0}
+  .card h3{margin:.1rem 0 .6rem;font-size:1rem}
+  .set-row{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;padding:.7rem 0;border-bottom:1px solid #2c2c2c}
+  .set-row:last-child{border-bottom:none}
+  .set-label{font-size:.98rem;color:#eee}
+  .set-sub{font-size:.8rem;color:#999;margin-top:.15rem;line-height:1.45}
+  .set-row-col{padding:.7rem 0;border-bottom:1px solid #2c2c2c}
+  .set-input{width:100%;background:#161616;border:1px solid #3a3a3a;border-radius:.6rem;color:#eee;padding:.55rem .7rem;font-size:1rem;margin-top:.45rem;box-sizing:border-box}
+  .set-input:disabled{opacity:.6}
+  .adv-toggle{display:flex;justify-content:space-between;align-items:center;width:100%;background:none;border:none;color:#7dd3fc;font-size:.95rem;padding:.8rem 0 0;min-height:0;cursor:pointer;text-align:left}
+  .adv-toggle .chev{transition:transform .2s ease;color:#888}
+  .adv-toggle.open .chev{transform:rotate(180deg)}
+  .sw{position:relative;display:inline-block;width:46px;height:27px;flex:none;margin-top:.1rem}
+  .sw input{position:absolute;opacity:0;width:0;height:0}
+  .sw .track{position:absolute;inset:0;background:#3a3a3a;border-radius:99px;transition:.2s;cursor:pointer}
+  .sw .track::after{content:"";position:absolute;top:3px;left:3px;width:21px;height:21px;border-radius:50%;background:#ddd;transition:.2s}
+  .sw input:checked + .track{background:#10a37f}
+  .sw input:checked + .track::after{transform:translateX(19px);background:#fff}
+  .sw input:disabled + .track{opacity:.45;cursor:default}
+  .bench-card{border:1px solid #333;border-radius:.9rem;padding:.9rem;margin:.8rem 0;background:#1c1c1c}
+  .bench-head{display:flex;justify-content:space-between;align-items:center}
+  .bench-grid{display:grid;grid-template-columns:1fr 1fr;gap:.7rem;background:#141414;border-radius:.7rem;padding:.8rem;margin-top:.7rem}
+  .bench-num{font-size:1.25rem;font-weight:700;color:#eee}
+  /* pals + generation sheets (PocketPal-style, dark) */
+  #palBar{display:flex;align-items:center;gap:.5rem;padding:.35rem .8rem 0}
+  #palBtn{background:#1d1d1d;border:1px solid #333;color:#ccc;border-radius:999px;padding:.3rem .7rem;font-size:.8rem;cursor:pointer}
+  .pal-dot{display:inline-block;width:12px;height:12px;border-radius:50%;border:1px solid #555;vertical-align:-1px;margin-right:.35rem}
+  .pal-dot-grey{background:linear-gradient(135deg,#3a3a3a 50%,#cfcfcf 50%)}
+  .pal-dot-mono{background:linear-gradient(135deg,#111 50%,#eee 50%)}
+  .pal-dot-sky{background:linear-gradient(135deg,#5aa9e6 50%,#d6eaf8 50%)}
+  .pal-dot-blue{background:linear-gradient(135deg,#1f5fd6 50%,#7fb0ff 50%)}
+  .pal-dot-green{background:linear-gradient(135deg,#7fc97f 50%,#dff3df 50%)}
+  .pal-dot-pink{background:linear-gradient(135deg,#f5a8d0 50%,#ffe3f1 50%)}
+  .pal-dot-orange{background:linear-gradient(135deg,#f5a623 50%,#ffe9c4 50%)}
+  .pal-dot-wine{background:linear-gradient(135deg,#a4133c 50%,#f8d7e0 50%)}
+  .backdrop{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:60;display:flex;align-items:flex-end;justify-content:center}
+  .backdrop.hidden{display:none}
+  .sheet{background:#161616;width:100%;max-width:640px;max-height:92vh;overflow-y:auto;border:1px solid #333;border-radius:1rem 1rem 0 0;padding:1rem 1rem 1.4rem}
+  .sheet-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:.6rem}
+  .sheet-head h3{margin:0;font-size:1.1rem}
+  .sheet-sec{color:#9a9a9a;font-size:.85rem;display:flex;align-items:center;gap:.7rem;margin:1.1rem 0 .5rem}
+  .sheet-sec::after{content:"";flex:1;border-top:1px solid #2c2c2c}
+  .sheet label.lbl{display:block;margin:.7rem 0 .3rem;color:#ddd}
+  .ep-prompt-row{display:flex;gap:.4rem;margin:.35rem 0}
+  .ep-prompt-row input{flex:1}
+  .pal-swatch{width:38px;height:38px;border-radius:50%;border:2px solid #444;cursor:pointer;padding:0}
+  .pal-swatch.sel{border-color:#fff;box-shadow:0 0 0 2px #161616,0 0 0 4px #fff}
+  .pal-row{display:flex;align-items:center;gap:.6rem;width:100%;text-align:left;background:#1c1c1c;border:1px solid #2c2c2c;border-radius:.8rem;padding:.7rem .8rem;margin:.4rem 0;color:#eee;cursor:pointer}
+  .pal-row .grow{flex:1;min-width:0}
+  .pal-row .sub{color:#9a9a9a;font-size:.82rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .seg{display:flex;border:1px solid #333;border-radius:999px;overflow:hidden;margin:.4rem 0}
+  .seg button{flex:1;background:#1c1c1c;color:#ccc;border:0;padding:.55rem;cursor:pointer;font-size:.95rem}
+  .seg button.seg-on{background:#e8e8e8;color:#111;font-weight:600}
+  .gen-slider-row{display:flex;gap:.6rem;align-items:center;margin:.3rem 0 .6rem}
+  .gen-slider-row input[type=range]{flex:1;accent-color:#eee;min-width:0}
+  .gen-num{width:76px;text-align:center}
+  .gen-cap{font-size:.78rem;letter-spacing:.06em;color:#bbb;margin-top:.9rem}
+  .gen-reset-menu{position:absolute;bottom:4.2rem;left:1rem;background:#222;border:1px solid #444;border-radius:.8rem;padding:.4rem;z-index:5;min-width:230px}
+  .gen-reset-menu button{display:block;width:100%;text-align:left;background:none;border:0;color:#eee;padding:.7rem .8rem;border-radius:.5rem;cursor:pointer;font-size:.98rem}
+  .gen-reset-menu button:hover{background:#2c2c2c}
+  .sheet-foot{display:flex;gap:.8rem;align-items:center;margin-top:1.1rem;position:relative}
+  .sheet-foot .grow{flex:1}
+  .html-preview{width:100%;height:260px;border:1px solid #333;border-radius:.6rem;background:#fff;margin:.3rem 0}
+  .inherit-banner{display:flex;align-items:center;gap:.5rem;width:100%;background:#262626;border:1px solid #333;color:#ddd;border-radius:.7rem;padding:.6rem .8rem;cursor:pointer;margin-bottom:.6rem}
+  /* PocketPal parity pass: drawer, header, composer, models, benchmark */
+  .side-nav{margin:.3rem 0 .7rem;border-bottom:1px solid #2c2c2c;padding-bottom:.6rem}
+  .nav-ico{width:1.7rem;text-align:center;flex:none;font-size:1.05rem}
+  .nav-btn{gap:.2rem}
+  .nav-sub{display:block;font-size:.78rem;color:#999}
+  .nav-ico.plus{color:#60a5fa}
+  /* SVG icon set (stroke icons in currentColor) */
+  .svg-ico{width:20px;height:20px;flex:none;vertical-align:-4px}
+  .nav-ico{width:2rem;height:2rem;display:inline-flex;align-items:center;justify-content:center;border-radius:.6rem;color:#9a9a9a}
+  .nav-ico .svg-ico{vertical-align:0}
+  .nav-btn.active .nav-ico{background:#1d2b22;color:#9fe8c8}
+  .icon-btn .svg-ico{vertical-align:0}
+  .composer-ico .svg-ico{vertical-align:0}
+  #sendBtn .svg-ico{vertical-align:0;width:19px;height:19px}
+  .pal-chev .svg-ico{width:14px;height:14px;vertical-align:0}
+  .msg-actions button .svg-ico{width:17px;height:17px;vertical-align:-3px}
+  .rep-flag .svg-ico{width:15px;height:15px;vertical-align:-2px}
+  .chat-ico .svg-ico{width:15px;height:15px;vertical-align:-3px}
+  .chat-menu button .svg-ico,.msg-menu button .svg-ico{width:17px;height:17px;vertical-align:-3px;margin-right:.45rem}
+  .mc-ico .svg-ico{width:18px;height:18px;vertical-align:0}
+  .mc-img .svg-ico{width:19px;height:19px;color:#9fe8c8;vertical-align:-4px;margin-right:.4rem}
+  .usage-head .svg-ico{width:16px;height:16px;vertical-align:-3px;margin-right:.35rem}
+  .chev{display:inline-flex;align-items:center;flex:none}
+  .chev .svg-ico{width:16px;height:16px;vertical-align:0}
+  .adv-toggle .chev .svg-ico,.usage-head .chev .svg-ico{margin-right:0}
+  h2 .svg-ico{width:23px;height:23px;color:#9fe8c8;margin-right:.4rem;vertical-align:-5px}
+  .set-label .svg-ico{width:18px;height:18px;color:#9fe8c8;margin-right:.4rem;vertical-align:-4px}
+  .welcome .orb .svg-ico{width:44px;height:44px;vertical-align:0}
+  .btn-stack .svg-ico{vertical-align:-4px;margin-right:.35rem}
+  .mf-item .svg-ico{width:17px;height:17px;vertical-align:-3px;margin-right:.4rem}
+  .mf-check .svg-ico{width:17px;height:17px;vertical-align:0}
+  #thinkBtn .svg-ico{width:16px;height:16px;vertical-align:-3px;margin-right:.3rem}
+  .head-titles{min-width:0;display:flex;flex-direction:column}
+  #chatTitle{font-weight:700;font-size:1.02rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52vw}
+  .head-sub{margin:0;background:none;border:none;color:#999;padding:0;font-size:.8rem;max-width:52vw;text-align:left}
+  #topbar .grow{flex:1}
+  .composer-row{display:flex;align-items:center;gap:.45rem}
+  .composer-row .grow{flex:1}
+  #sendBtn{min-width:44px;height:42px;border-radius:50%;background:#333;color:#eee;border:1px solid #444;font-size:1.1rem;cursor:pointer;padding:0}
+  #sendBtn.stop{background:#2e2e2e}
+  .composer-ico{background:none;border:none;color:#9a9a9a;font-size:1.2rem;min-width:40px;height:42px;border-radius:50%;cursor:pointer;padding:0}
+  #voiceBtn.on{color:#10a37f}
+  #palBtn{display:inline-flex;align-items:center;gap:.35rem;background:none;border:none;color:#ddd;font-size:.88rem;cursor:pointer;padding:.3rem .2rem;max-width:38vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pal-chev{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:#111;color:#fff;border:1px solid #444;font-size:.8rem;flex:none}
+  #thinkBtn{border-radius:999px;padding:.5rem .85rem;border:1px solid #333;background:#1d1d1d;color:#777;cursor:pointer;font-size:.9rem;flex:none}
+  #thinkBtn.think-on{background:#e8e8e8;color:#111;border-color:#e8e8e8;font-weight:600}
+  .think-box{border:1px solid #333;background:#141414;border-radius:.7rem;padding:.55rem .8rem;margin:.35rem 0;color:#aaa;white-space:pre-wrap}
+  .think-box summary{cursor:pointer;color:#888;font-size:.85rem}
+  .pal-row.active{background:#263029;border-color:#33503f}
+  .pal-edit{background:none;border:none;color:#9a9a9a;font-size:1.05rem;cursor:pointer;padding:.25rem;flex:none}
+  .pal-tabs{margin-bottom:.4rem}
+  .models-head{display:flex;justify-content:space-between;gap:.6rem;align-items:flex-start}
+  .models-filter-menu{background:#232323;border:1px solid #444;border-radius:.9rem;padding:.6rem;margin:.4rem 0}
+  .models-filter-menu.hidden{display:none}
+  .mf-item{display:flex;align-items:center;gap:.6rem;width:100%;text-align:left;background:none;border:none;color:#eee;padding:.65rem .5rem;font-size:.98rem;cursor:pointer;border-radius:.5rem}
+  .mf-item:hover{background:#2c2c2c}
+  .mf-item .mf-check{width:1.2rem;flex:none;color:#9fe8c8}
+  .mf-item .mf-ico{margin-left:auto;color:#999;flex:none}
+  .mf-sep{border-top:1px solid #3a3a3a;margin:.3rem 0}
+  .models-sec-head{display:flex;justify-content:space-between;align-items:center;color:#7dd3fc;font-size:1.05rem;margin:1.05rem 0 .2rem;cursor:pointer;background:none;border:none;width:100%;text-align:left;padding:0;font-family:inherit}
+  .model-card{border:1px solid #333;border-radius:.9rem;padding:.8rem;margin:.5rem 0;background:#202020}
+  .model-card .mc-top{display:flex;align-items:center;gap:.5rem}
+  .model-card .mc-name{flex:1;min-width:0;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .model-card .mc-size{color:#999;font-size:.85rem;white-space:nowrap}
+  .mc-loaded-dot{width:10px;height:10px;border-radius:50%;background:#22c55e;flex:none}
+  .mc-note{color:#999;font-size:.8rem;margin-top:.3rem}
+  .mc-actions{display:flex;align-items:center;gap:.35rem;margin-top:.7rem}
+  .mc-primary{flex:1;border-radius:999px;padding:.7rem;font-size:1rem;background:#14532d;color:#bbf7d0;border:1px solid #1f7a45;cursor:pointer}
+  .mc-primary:disabled{opacity:.55;cursor:default}
+  .mc-ico{background:none;border:none;color:#bbb;font-size:1.15rem;cursor:pointer;padding:.35rem;min-width:40px;min-height:40px}
+  .mc-ico.danger{color:#f87171}
+  #modelFab{position:fixed;right:1rem;bottom:1.1rem;width:56px;height:56px;border-radius:16px;font-size:1.7rem;background:#2b2b2b;color:#eee;border:1px solid #444;box-shadow:0 8px 22px rgba(0,0,0,.5);z-index:40;cursor:pointer}
+  .fab-menu{position:fixed;right:1rem;bottom:5rem;background:#232323;border:1px solid #444;border-radius:.8rem;padding:.3rem;z-index:41;min-width:250px;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+  .fab-menu.hidden{display:none}
+  .fab-menu button{display:block;width:100%;text-align:left;background:none;border:none;color:#eee;padding:.65rem .7rem;border-radius:.5rem;font-size:.95rem;cursor:pointer}
+  .fab-menu button:hover{background:#2c2c2c}
+  .bench-note{background:#4a2320;color:#ffb37a;border-radius:.8rem;padding:.85rem .95rem;margin:.8rem 0;line-height:1.5}
+  .bench-start{width:100%;border-radius:999px;padding:.85rem;font-size:1.05rem}
+  .bench-results-head{display:flex;justify-content:space-between;align-items:center;margin-top:1.1rem}
+  .bench-results-head h3{margin:0}
+  .bench-sec{margin:.4rem 0}
+  .bench-sec .bsec-title{color:#bbb;font-size:.9rem;margin:.55rem 0 .15rem}
+  .bench-metrics{background:#141414;border:1px solid #2c2c2c;border-radius:.7rem;padding:.8rem;margin-top:.6rem}
+  .legal-links{display:flex;justify-content:center;align-items:center;gap:.5rem;margin-top:.8rem}
+  .ui-dialog-backdrop{align-items:center;padding:1rem}
+  .ui-dialog{background:#1e1e1e;border:1px solid #444;border-radius:1rem;padding:1.05rem;width:min(92vw,360px);box-shadow:0 18px 48px rgba(0,0,0,.65)}
+  .ui-dialog-title{font-weight:700;font-size:1.05rem;color:#eee;margin-bottom:.45rem}
+  .ui-dialog-msg{color:#bbb;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+  .ui-dialog-btns{display:flex;justify-content:flex-end;gap:.6rem;margin-top:1rem}
+  .ui-dialog-btns button{min-width:92px;padding:.65rem 1rem;border-radius:.7rem;font-size:.98rem;cursor:pointer}
+  .ui-dialog-btns .danger{background:#b91c1c;color:#fff;border:1px solid #b91c1c}
+  .ui-dialog-btns #uiDialogYes{background:#e8e8e8;color:#111;border:1px solid #e8e8e8;font-weight:600}
+  .ui-dialog-btns #uiDialogYes.danger{background:#b91c1c;color:#fff;border-color:#b91c1c}
+  /* Saathi Pal Plus page */
+  .plus-page{max-width:640px}
+  .plus-top{display:flex;justify-content:space-between;align-items:center}
+  .plus-brand{color:#7dd3fc;font-weight:700;display:flex;gap:.45rem;align-items:center;font-size:1.02rem}
+  .plus-spark{color:#38bdf8}
+  .plus-title{font-family:Georgia,'Times New Roman',serif;font-size:2.15rem;line-height:1.12;margin:.75rem 0 .45rem;color:#f5f5f5;font-weight:700}
+  .plus-sub{color:#aaa;font-size:1.02rem;line-height:1.55;margin:0 0 1rem}
+  .plus-hero{width:100%;height:190px;object-fit:cover;object-position:center;border-radius:1rem;border:1px solid #333;margin-bottom:1rem;display:block;background:#111}
+  .plus-features{padding:.35rem .95rem}
+  .plus-row{display:flex;align-items:center;gap:.85rem;width:100%;background:none;border:none;border-bottom:1px solid #2c2c2c;color:#eee;padding:.9rem 0;cursor:pointer;text-align:left;font:inherit}
+  .plus-row:last-child{border-bottom:none}
+  .plus-ico{width:46px;height:46px;border-radius:13px;display:inline-flex;align-items:center;justify-content:center;color:#fff;flex:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
+  .plus-ico.voice{background:linear-gradient(135deg,#10a37f,#0ea5a4)}
+  .plus-ico.api{background:linear-gradient(135deg,#2563eb,#0ea5e9)}
+  .plus-row-text{flex:1;min-width:0}
+  .plus-row-name{display:block;font-size:1.06rem}
+  .plus-row-sub{display:block;color:#999;font-size:.82rem;margin-top:.18rem;line-height:1.4}
+  .plus-ready{color:#34d399;font-weight:600;white-space:nowrap}
+  .plus-amounts{display:grid;grid-template-columns:1fr 1fr;gap:.7rem;margin:.8rem 0 1rem}
+  .plus-amt{background:#262626;border:2px solid #333;color:#eee;border-radius:.9rem;padding:1.05rem;font-size:1.15rem;cursor:pointer;font-family:inherit}
+  .plus-amt.sel{border-color:#e8e8e8;background:#2e2e2e;font-weight:700}
+  .plus-cta{width:100%;border-radius:999px;padding:1rem;font-size:1.08rem;background:#2b2b2b;color:#777;border:1px solid #333;cursor:default;font-family:inherit}
+  .plus-cta.ready{background:#e8e8e8;color:#111;border-color:#e8e8e8;font-weight:700;cursor:pointer}
+  .plus-foot{text-align:center;color:#999;margin-top:1rem;font-size:.92rem}
+  .plus-link{background:none;border:none;color:#7dd3fc;cursor:pointer;font:inherit;text-decoration:none;padding:0}
+  .plus-link:hover{text-decoration:underline}
+
+  .kv{display:flex;justify-content:space-between;gap:.8rem;padding:.35rem 0;border-bottom:1px solid #2b2b2b;font-size:.9rem}
+  .kv:last-child{border-bottom:0}
+  .kv span{color:#999} .kv b{text-align:right;overflow:hidden;text-overflow:ellipsis}
+  label{display:block;margin:.7rem 0 .35rem;font-size:.9rem;color:#bbb}
+  .text-input{width:100%;font-size:16px;font-family:inherit;background:#262626;color:#eee;border:1px solid #3a3a3a;border-radius:.6rem;padding:.6rem .7rem;min-height:46px}
+  textarea.text-input{resize:vertical;line-height:1.4}
+  .rowline{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+  .rowline .grow{flex:1}
+  .badge{font-size:.72rem;border-radius:999px;padding:.3rem .6rem;background:#333;color:#ccc}
+  .badge.ok{background:#14532d;color:#bbf7d0} .badge.warn{background:#713f12;color:#fde68a}
+  .model-row{border:1px solid #333;border-radius:.7rem;padding:.65rem .7rem;margin:.5rem 0;background:#232323}
+  .model-row b{display:block} .model-row small{color:#aaa;display:block;margin:.2rem 0 .45rem;line-height:1.4}
+  .mem-row{display:flex;gap:.5rem;align-items:flex-start;background:#262626;border:1px solid #333;border-radius:.7rem;padding:.55rem .65rem;margin:.4rem 0}
+  .mem-row .t{flex:1;line-height:1.4}
+  .mem-row .t small{color:#888;display:block;font-size:.72rem;margin-top:.2rem}
+  button.danger{background:#7f1d1d}
+  .btn-stack{display:flex;flex-direction:column;gap:.5rem;margin-top:.5rem}
+  .tips{margin:.3rem 0;padding-left:1.2rem;color:#bbb;line-height:1.6}
+  code{background:#111;border:1px solid #333;border-radius:.35rem;padding:.05rem .35rem;font-size:.85em}
+  @media (max-width:819px){
+    #sidebar{position:fixed;left:0;top:0;bottom:0;transform:translateX(-105%);transition:transform .22s ease;box-shadow:0 0 40px rgba(0,0,0,.6)}
+    #sidebar.open{transform:none}
+    #drawerBtn{display:inline-flex}
+    #drawerClose{display:inline-flex}
+    #scrim{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:30}
+    #scrim.show{display:block}
+  }
+  @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
 </head>
 <body>
-  <aside class="sidebar" id="sidebar">
-    <div class="sidebar-header">
-      <div class="sidebar-brand">
-        <span class="orb">✦</span>
-        <span class="brand-text">ARGON-OMEGA<small>offline studio</small></span>
-      </div>
-      <button class="icon-btn" onclick="toggleSidebar()" title="Close sidebar (Ctrl+B)">☰</button>
+<div id="scrim"></div>
+
+<aside id="sidebar">
+  <div class="side-top">
+    <div class="brand"><img class="brand-logo" src="/assets/buddy-logo-48.png" alt="" width="22" height="22"> Saathi Pal</div>
+    <button class="ghost icon-btn" id="drawerClose" type="button" aria-label="Close sidebar"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+  </div>
+  <nav class="side-nav" id="drawerNav">
+    <a class="nav-btn" href="/chat" data-view="chat"><span class="nav-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/></svg></span><span>Chat</span></a>
+    <a class="nav-btn" href="/pals" data-view="pals"><span class="nav-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9.9 15.5A2 2 0 0 0 8.5 14.1L2.4 12.5a.5.5 0 0 1 0-1L8.5 9.9A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0z"/><path d="M5 3v4M3 5h4"/><path d="M19 17v4M17 19h4"/></svg></span><span>Pals</span></a>
+    <a class="nav-btn" href="/models" data-view="models"><span class="nav-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span><span>Models</span></a>
+    <a class="nav-btn" href="/benchmark" data-view="benchmark"><span class="nav-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg></span><span>Benchmark</span></a>
+    <a class="nav-btn" href="/settings" data-view="settings"><span class="nav-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span>Settings</span></a>
+    <a class="nav-btn" href="/plus" data-view="plus"><span class="nav-ico plus"><svg class="svg-ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9z"/></svg></span><span>Saathi Pal Plus<span class="nav-sub">Hands-free voice, Local API server</span></span></a>
+    <a class="nav-btn" href="/info" data-view="info"><span class="nav-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span><span>App Info</span></a>
+  </nav>
+  <div class="chats-section">
+    <div class="side-label chats-label">All chats</div>
+    <button id="newChatBtn" class="new-chat" type="button"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg> New chat</button>
+    <div class="side-search" id="sideSearch"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="chatSearch" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
+      <button id="searchClearBtn" type="button" title="Clear search" aria-label="Clear search"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
-
-    <button class="btn-new-chat compact" onclick="newChat()" title="New chat (Ctrl+Shift+O)">
-      <span aria-hidden="true">＋</span><span>New chat</span>
-    </button>
-
-    <div class="tools-drawer" id="toolsDrawer">
-      <button class="tools-toggle" id="toolsToggle" onclick="toggleToolsDrawer()" aria-expanded="true" aria-controls="toolsList">
-        <span class="tt-label"><span aria-hidden="true">🧰</span> Tools</span>
-        <span class="tools-caret" id="toolsCaret">▾</span>
+    <div id="searchHint" class="search-hint-line"></div>
+    <div id="historyList" class="side-list"><div class="side-empty">Loading chats…</div></div>
+  </div>
+  <div class="side-bottom">
+    <div class="usage" id="usageBox">
+      <button type="button" class="usage-head" id="usageToggle" aria-expanded="false" aria-controls="usageBody">
+        <span><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>Device info &amp; usage</span><span class="chev"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></span>
       </button>
-      <div class="tools-list" id="toolsList">
-        <button class="tools-item" data-tab="ide" onclick="switchTab('ide'); ideInit();">
-          <span class="ti-icon" aria-hidden="true">⌨️</span><span>Code IDE</span>
+      <div id="usageBody" class="usage-body hidden">
+        <div class="row"><span>Server RAM (app)</span><b id="uRss">–</b></div>
+        <div class="row"><span>Device RAM</span><b id="uRam">–</b></div>
+        <div class="ram-bar"><div id="ramBarFill"></div></div>
+        <div class="row"><span>Storage</span><b id="uStorage">–</b></div>
+        <div class="ram-bar"><div id="storageFill"></div></div>
+        <div class="row"><span>Model</span><b id="uModel">–</b></div>
+        <div class="row"><span>Chats</span><b id="uChats">–</b></div>
+        <div class="row"><span>Uptime</span><b id="uUptime">–</b></div>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<main id="main">
+  <header id="topbar">
+    <button class="ghost icon-btn" id="drawerBtn" type="button" aria-label="Open sidebar"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    <button class="ghost icon-btn" id="sbToggle" type="button" aria-label="Toggle sidebar" title="Open/close sidebar"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    <div class="head-titles">
+      <div id="chatTitle">Saathi Pal</div>
+      <button class="pill head-sub" id="modelPill" type="button" title="Choose a model">Choose model</button>
+    </div>
+    <span class="grow"></span>
+    <button class="ghost icon-btn" id="headerNewBtn" type="button" title="New chat" aria-label="New chat"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/><path d="M12 8v6M9 11h6"/></svg></button>
+    <button class="ghost icon-btn" id="chatHeadMenuBtn" type="button" title="Chat options" aria-label="Chat options"><svg class="svg-ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>
+  </header>
+
+  <section class="view" id="view-chat">
+    <main id="chatBox">
+      <div class="welcome" id="welcome">
+        <div class="orb"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9.9 15.5A2 2 0 0 0 8.5 14.1L2.4 12.5a.5.5 0 0 1 0-1L8.5 9.9A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0z"/><path d="M5 3v4M3 5h4"/><path d="M19 17v4M17 19h4"/></svg></div>
+        <h2>Offline AI chat</h2>
+        <p>Fast answers on this device — no internet. Greetings, math and simple facts reply instantly; download the small phone model in <b><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg> Models</b> (sidebar) for full chat.</p>
+        <div class="chips" data-suggest="pool">
+          <button class="chip" type="button" data-q="Hello">Hello</button>
+          <button class="chip" type="button" data-q="What is 17*24+9?">What is 17*24+9?</button>
+          <button class="chip" type="button" data-q="What is the capital of Nepal?">Capital of Nepal?</button>
+          <button class="chip" type="button" data-q="Explain photosynthesis in two lines">Explain photosynthesis</button>
+          <button class="chip" type="button" data-q="remember that I am learning Python">remember that I am learning Python</button>
+        </div>
+      </div>
+    </main>
+    <form id="composer">
+      <textarea id="promptInput" rows="1" placeholder="Type your message here" autocomplete="off"></textarea>
+      <div class="composer-row">
+        <button id="attachBtn" type="button" class="composer-ico" title="Choose model"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button>
+        <button id="palBtn" type="button" title="Choose a pal (persona)"><span class="pal-chev"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></span>Pal: None</button>
+        <button id="thinkBtn" type="button" class="think-on" title="Include AI thinking in context"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9.9 15.5A2 2 0 0 0 8.5 14.1L2.4 12.5a.5.5 0 0 1 0-1L8.5 9.9A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0z"/><path d="M5 3v4M3 5h4"/><path d="M19 17v4M17 19h4"/></svg>Think</button>
+        <span class="grow"></span>
+        <button id="micBtn" type="button" class="mic-btn composer-ico" title="Voice input"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></button>
+        <button id="voiceBtn" type="button" class="composer-ico" title="Hands-free voice conversation"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2"/></svg></button>
+        <button id="sendBtn" type="submit" title="Send"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
+      </div>
+    </form>
+    <input type="file" id="importFileInput" accept="application/json,.json" style="display:none">
+  </section>
+
+  <section class="view hidden" id="view-personal">
+    <div class="page">
+      <h2><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>Personal Intelligence</h2>
+      <p class="muted">What Saathi Pal knows about you — saved <b>only on this device</b> in the local database, never uploaded. The chat uses it (greetings with your name, answers like “what do you remember?”, and as context for the model). Delete anything, any time.</p>
+      <div class="card">
+        <h3>Your profile</h3>
+        <label for="pName">Your name</label>
+        <input class="text-input" id="pName" type="text" placeholder="e.g. Suman" autocomplete="off">
+        <label for="pAbout">About you</label>
+        <textarea class="text-input" id="pAbout" rows="3" placeholder="e.g. I live in Pokhara. I prefer short answers. I am learning Python."></textarea>
+        <div class="btn-stack"><button id="pSave" type="button">Save profile</button></div>
+      </div>
+      <div class="card">
+        <h3>Remembered facts</h3>
+        <label for="pMemText">Teach Saathi Pal something</label>
+        <div class="rowline">
+          <input class="text-input grow" id="pMemText" type="text" placeholder="e.g. My birthday is in June" autocomplete="off">
+          <button id="pMemAdd" type="button"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg> Add</button>
+        </div>
+        <div id="pMemList" style="margin-top:.6rem"></div>
+        <div class="btn-stack"><button id="pForgetAll" class="danger ghost" type="button">Forget everything about me</button></div>
+      </div>
+      <div class="card">
+        <h3>In chat you can also say</h3>
+        <ul class="tips">
+          <li><code>my name is …</code> / <code>what is my name?</code></li>
+          <li><code>remember that I …</code></li>
+          <li><code>what do you remember?</code></li>
+          <li><code>forget that …</code> / <code>forget everything</code></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="view hidden" id="view-models">
+    <div class="page">
+      <h2><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>Models</h2>
+      <div class="models-head">
+        <p class="muted" id="modelsHint" style="margin-top:0">Download a small GGUF model. The phone model (~400 MB) runs on 1 GB RAM devices.</p>
+        <button id="modelsFilterBtn" type="button" class="ghost icon-btn" title="Filters" aria-label="Filters"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M2 14h4M10 8h4M18 16h4"/></svg></button>
+      </div>
+      <div class="models-filter-menu hidden" id="modelsFilterMenu">
+        <div class="muted" style="padding:.3rem .5rem">Filters</div>
+        <button type="button" class="mf-item" data-filter="hf"><span class="mf-check"></span><span>Hugging Face Models</span><span class="mf-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span></button>
+        <button type="button" class="mf-item" data-filter="downloaded"><span class="mf-check"></span><span>Downloaded Models</span><span class="mf-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg></span></button>
+        <div class="muted" style="padding:.5rem .5rem .3rem">View</div>
+        <button type="button" class="mf-item" data-filter="group"><span class="mf-check"></span><span>Group by Model Type</span><span class="mf-ico"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span></button>
+        <div class="mf-sep"></div>
+        <button type="button" class="mf-item" id="modelsResetBtn"><span class="mf-check"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 0 1 9-9 9.7 9.7 0 0 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.7 9.7 0 0 1-6.7-2.7L3 16"/><path d="M8 16H3v5"/></svg></span><span>Reset Models List</span></button>
+      </div>
+      <div id="modelsSections"><div class="side-empty">Loading models…</div></div>
+      <p class="muted" id="uploadStatus"></p>
+      <input type="file" id="modelFileInput" accept=".gguf" style="display:none">
+      <button id="uploadModelBtn" type="button" class="hidden"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg> Upload a model (.gguf)</button>
+    </div>
+    <button id="modelFab" type="button" aria-label="Find more models" title="Find more models"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button>
+    <div class="fab-menu hidden" id="modelFabMenu">
+      <button type="button" data-fab="upload"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg> Upload a .gguf model</button>
+      <button type="button" data-fab="hf"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg> Browse Hugging Face</button>
+      <button type="button" data-fab="recommended"><svg class="svg-ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></svg> Download recommended model</button>
+    </div>
+  </section>
+
+  <section class="view hidden" id="view-pals">
+    <div class="page">
+      <h2><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Pals</h2>
+      <p class="muted">A pal is a persona: its own personality, greeting, suggested prompts, talents and generation settings. Pick one in chat (the <b>Pal:</b> button above the message box) or below — “No Pal” is plain Saathi Pal.</p>
+      <div id="palsPageList"><div class="side-empty">Loading pals…</div></div>
+      <div class="btn-stack"><button id="palsNewPageBtn" type="button"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg> New Pal</button></div>
+    </div>
+  </section>
+<section class="view hidden" id="view-plus">
+    <div class="page plus-page">
+      <div class="plus-top">
+        <div class="plus-brand"><svg class="plus-spark" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9z"/></svg><img src="/assets/buddy-logo-48.png" alt="" width="22" height="22"> Saathi Pal Plus</div>
+        <button type="button" class="ghost icon-btn" id="plusClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <h1 class="plus-title">Push local AI further.</h1>
+      <p class="plus-sub">Plus keeps Saathi Pal free and open source. The extra features are our thanks.</p>
+      <img class="plus-hero" src="/assets/plus-hero.jpg" alt="Saathi Pal chat on a phone, fully offline" width="640" height="260">
+      <div class="card plus-features">
+        <button type="button" class="plus-row" id="plusRowVoice" title="Open Settings">
+          <span class="plus-ico voice"><svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.38-1.14-1-1.14z"/></svg></span>
+          <span class="plus-row-text"><span class="plus-row-name">Hands-free voice</span><span class="plus-row-sub" id="plusHandsSub">…</span></span>
+          <span class="plus-ready">✓ Ready</span>
         </button>
-        <button class="tools-item" data-tab="gallery" onclick="switchTab('gallery'); loadGallery();">
-          <span class="ti-icon" aria-hidden="true">🎨</span><span>Gallery</span>
+        <button type="button" class="plus-row" id="plusRowApi" title="Open Settings">
+          <span class="plus-ico api"><svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><rect x="3" y="4" width="18" height="6.5" rx="2"/><rect x="3" y="13.5" width="18" height="6.5" rx="2"/><circle cx="7.2" cy="7.2" r="1.4" fill="#bfdbfe"/><circle cx="7.2" cy="16.7" r="1.4" fill="#bfdbfe"/></svg></span>
+          <span class="plus-row-text"><span class="plus-row-name">Local API server</span><span class="plus-row-sub" id="plusApiSub">…</span></span>
+          <span class="plus-ready">✓ Ready</span>
         </button>
-        <button class="tools-item" data-tab="video" onclick="switchTab('video'); loadVideoStudio();">
-          <span class="ti-icon" aria-hidden="true">🎬</span><span>Video studio</span>
-        </button>
+      </div>
+      <p class="muted">Speed depends on your phone and model.</p>
+      <p style="color:#ddd">Plus is optional. Chatting stays free.</p>
+      <p class="muted" style="color:#bbb">Pay what feels right. Every amount unlocks the same features.</p>
+      <div class="plus-amounts" id="plusAmounts">
+        <button type="button" class="plus-amt" data-amt="£4.19">£4.19</button>
+        <button type="button" class="plus-amt" data-amt="£8.49">£8.49</button>
+        <button type="button" class="plus-amt" data-amt="£20.99">£20.99</button>
+        <button type="button" class="plus-amt" data-amt="£42.49">£42.49</button>
+      </div>
+      <button id="plusCta" type="button" class="plus-cta" disabled>Choose an amount</button>
+      <div class="plus-foot">
+        <span>Support the project</span> ·
+        <button type="button" class="plus-link" id="plusRestore">Restore</button> ·
+        <a class="plus-link" href="https://github.com/loginsilent1/argon-omega" target="_blank" rel="noopener">Open source ↗</a>
       </div>
     </div>
-
-    <button type="button" class="sidebar-search search-row" id="chatSearchBtn" onclick="focusChatSearch()" aria-label="Search chats">
-      <span aria-hidden="true">🔎</span>
-      <span class="search-row-text">Search chats…</span>
-    </button>
-    <label class="sidebar-search search-field" id="chatSearchField" for="chatSearchInput" role="search" style="display:none;">
-      <span aria-hidden="true">🔎</span>
-      <input id="chatSearchInput" type="search" placeholder="Search chats…" autocomplete="off" oninput="filterHistory(this.value)" />
-    </label>
-
-    <div class="sidebar-section-header">
-      <span class="sidebar-section-title">Recent chats</span>
-    </div>
-    <div class="history-list" id="historyList"></div>
-
-    <div class="archive-block" id="archiveBlock" style="display:none;">
-      <button class="archive-toggle" onclick="toggleArchiveList()" aria-expanded="false" id="archiveToggle">
-        <span aria-hidden="true">📦</span><span>Archived</span>
-        <span class="archive-count" id="archiveCount">0</span>
-        <span style="margin-left:auto;" id="archiveCaret">▾</span>
-      </button>
-      <div class="archive-list" id="archiveList"></div>
-    </div>
-
-
-    <div class="sidebar-actions">
-      <button class="sidebar-action icon-only" onclick="openSettings()" title="Settings &amp; benchmark (Ctrl+,)" aria-label="Settings">
-        <span class="sa-icon" aria-hidden="true">⚙️</span>
-      </button>
-      <button class="sidebar-action icon-only" onclick="openModels()" title="Models &amp; storage" aria-label="Models">
-        <span class="sa-icon" aria-hidden="true">🧠</span>
-      </button>
-    </div>
-
-    <div class="sidebar-foot">
-      <span class="dot"></span>
-      <span id="sidebarFootText">100% offline · nothing leaves this machine</span>
-    </div>
-  </aside>
-
-  <main class="main">
-    <header class="topbar">
-      <button class="icon-btn" id="openSidebarBtn" onclick="toggleSidebar()" title="Open sidebar (Ctrl+B)" style="display:none;">☰</button>
-      <div class="model-pill" onclick="newChat()" title="New chat" role="button" tabindex="0"
-           onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();newChat();}">
-        <span class="brand-mark" aria-hidden="true">✦</span>
-        <span class="brand-name">ARGON-OMEGA</span>
-        <span class="tag">OFFLINE</span>
+  </section>
+<section class="view hidden" id="view-info">
+    <div class="page">
+      <h2><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>App Info</h2>
+      <div class="card">
+        <div style="font-size:1.6rem;font-weight:700">Saathi Pal</div>
+        <p class="muted">An app that brings language models directly to your phone. Runs 100% offline on llama.cpp (llama-server) plus your browser — no cloud, no account.</p>
+        <div class="btn-stack"><button id="infoVer" type="button" class="ghost">v1.0.0 (lite) <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></button></div>
+        <p class="muted" id="infoLlama">llama.cpp — checking llama-server…</p>
+        <div class="kv"><span>Model engine</span><b id="infoEngine">–</b></div>
+        <div class="kv"><span>Loaded model</span><b id="infoModel">–</b></div>
+        <div class="kv"><span>Knowledge packs</span><b id="infoKb">–</b></div>
       </div>
-      <span class="top-chip" id="demoChip" style="display:none;" title="No GGUF installed — replies are simulated locally">🧪 Demo</span>
-      <span class="topbar-spacer"></span>
-      <button class="chip-btn" id="offlineModeBtn" onclick="toggleOfflineMode()" title="Offline mode">✈️ <span class="t-label">Offline</span></button>
-    </header>
-
-    <!-- CHAT TAB -->
-    <div id="tab-chat" class="tab-view active">
-      <div class="chat-scroll" id="chatScroll">
-        <div class="chat-container" id="chatBox">
-          <div class="welcome-screen" id="welcomeScreen">
-            <div class="welcome-orb">✦</div>
-            <div class="welcome-title">What can I help with?</div>
-            <div class="welcome-sub">100% offline — no account, no cloud. Runs on local compute, a curated knowledge base and 44 code recipes until you install weights.</div>
-            <div class="welcome-badge" id="welcomeBadge">⚡ Local engine ready</div>
-            <div class="suggestion-grid">
-              <button class="suggestion-chip" data-icon="🧠" onclick="useSuggestion('Explain how mmap works in llama-server')">
-                <span><strong>Explain mmap</strong>
-                <span>How local model memory mapping works</span></span>
-              </button>
-              <button class="suggestion-chip" data-icon="🐍" onclick="useSuggestion('Write a Python script to scan a directory for large files')">
-                <span><strong>Write a Python script</strong>
-                <span>Scan a directory for large files</span></span>
-              </button>
-              <button class="suggestion-chip" data-icon="💾" onclick="useSuggestion('Remember that my favorite language is Python')">
-                <span><strong>Save to memory</strong>
-                <span>Store a personal fact in SSD ROM</span></span>
-              </button>
-              <button class="suggestion-chip" data-icon="🛡️" onclick="useSuggestion('What are common SQL injection vulnerabilities and how to fix them?')">
-                <span><strong>Security advice</strong>
-                <span>SQL injection patterns &amp; fixes</span></span>
-              </button>
-            </div>
-          </div>
+      <div class="card">
+        <h3>Support the Project</h3>
+        <p class="muted" style="margin-top:0">If you enjoy using Saathi Pal, please consider supporting the project by:</p>
+        <div class="btn-stack"><a class="nav-btn" style="justify-content:center" href="https://github.com/loginsilent1/argon-omega" target="_blank" rel="noopener"><svg class="svg-ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></svg>Star on GitHub</a></div>
+        <p class="muted" style="text-align:center">or by</p>
+        <div class="btn-stack"><a class="nav-btn" style="justify-content:center" href="https://github.com/loginsilent1/argon-omega/issues" target="_blank" rel="noopener"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg>Sharing your thoughts</a></div>
+      </div>
+      <div class="card">
+        <h3>Tour</h3>
+        <p class="muted" style="margin-top:0">Replay the welcome screen to see what Saathi Pal offers.</p>
+        <div class="btn-stack"><button id="infoTour" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg> Show intro again</button></div>
+      </div>
+      <div class="card">
+        <h3>Open-source notices</h3>
+        <p class="muted" style="margin-top:0">Built on open-source work: <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener">llama.cpp</a> (MIT); model weights under their own licenses (Apache-2.0 / Gemma Terms / Liquid license — see each model's Hugging Face card). Everything runs locally on your device; no data leaves it.</p>
+        <div class="legal-links">
+          <button type="button" class="ghost" id="infoPrivacy">Privacy Policy</button><span class="muted">·</span>
+          <button type="button" class="ghost" id="infoTerms">Terms of Service</button>
+        </div>
+        <div style="text-align:center;margin-top:.5rem"><button type="button" class="ghost" id="infoNotices">Open-source notices</button></div>
+      </div>
+    </div>
+  </section>
+  <section class="view hidden" id="view-benchmark">
+    <div class="page">
+      <h2><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>Benchmark</h2>
+      <div class="card">
+        <button type="button" class="adv-toggle" id="benchDevToggle" aria-expanded="false" style="padding-top:0;color:#eee;font-size:1rem">Device Information <span class="chev"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></span></button>
+        <div class="muted" id="bDevSummary">Loading device info…</div>
+        <div id="benchDevBody" class="hidden">
+          <div class="kv"><span>CPU cores</span><b id="bCores">–</b></div>
+          <div class="kv"><span>Device RAM</span><b id="bRam">–</b></div>
+          <div class="kv"><span>Storage</span><b id="bStorage">–</b></div>
+          <div class="kv"><span>Browser / OS</span><b id="bBrowser">–</b></div>
         </div>
       </div>
-
-      <button type="button" id="scrollFab" class="scroll-fab" onclick="jumpToBottom()" title="Scroll to latest message">↓</button>
-
-      <div class="input-wrapper">
-        <form class="composer" id="composer" onsubmit="sendMessage(event)">
-          <div class="composer-row">
-            <textarea id="promptInput" rows="1" placeholder="Message ARGON-OMEGA — ask for code, an explanation, or say “remember that …”" autocomplete="off"></textarea>
-            <button type="submit" id="sendBtn" class="send-btn" title="Send (Enter)">↑</button>
-          </div>
-          <div class="composer-tools">
-            <button type="button" id="imageModeBtn" class="tool-btn" onclick="toggleImageMode()" title="Toggle image generation mode">🎨 Image</button>
-            <button type="button" id="quantumToggleBtn" class="tool-btn active" onclick="toggleQuantumMode()" title="Quantum reasoning enabled">⚛️ Quantum ON</button>
-            <span class="spacer"></span>
-            <select id="brainSelect" class="model-select" onchange="selectBrain()" title="Model / brain used for replies">
-              <option value="auto">⚡ Auto brain</option>
-              <option value="qwen2.5-coder-7b-instruct-q4_k_m.gguf">💻 Qwen Coder 7B</option>
-              <option value="qwen2.5-coder-32b-instruct-IQ3_XS.gguf">🏗️ Qwen Coder 32B</option>
-              <option value="Phi-4-mini-instruct-Q4_K_M.gguf">🧮 Phi-4 mini</option>
-              <option value="phi-4-Q4_K_M.gguf">🧠 Phi-4 14B</option>
-              <option value="gemma-3-4b-it-Q4_K_M.gguf">🌐 Gemma 3 4B</option>
-              <option value="gemma-3-1b-it-Q4_K_M.gguf">⚡ Gemma 3 1B</option>
-            </select>
-            <select id="thinkingLevelSelect" title="Thinking level: Low = fast, Mid = balanced, High = deep">
-              <option value="low">⚡ Low</option>
-              <option value="mid" selected>⚖️ Mid</option>
-              <option value="high">🧠 High</option>
-            </select>
-            <span id="charCount" style="font-size:.68rem;color:#6f8299;font-variant-numeric:tabular-nums;">0</span>
-          </div>
-        </form>
-        <div class="composer-hint">
-          <span class="kbd-hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · <kbd>Ctrl</kbd>+<kbd>K</kbd> focus · <kbd>Esc</kbd> stop</span>
-          <span id="composerStatus">100% offline · local SSD ROM</span>
+      <select id="bModel" class="set-input"></select>
+      <button type="button" class="adv-toggle" id="bAdvancedToggle" aria-expanded="false" style="justify-content:center;margin-top:.4rem"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M2 14h4M10 8h4M18 16h4"/></svg> Advanced Settings <span class="chev"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></span></button>
+      <div id="bAdvanced" class="card hidden">
+        <label class="lbl" for="bPP">Prompt processing tokens (PP)</label>
+        <input class="set-input" id="bPP" type="number" min="64" max="2048" step="64" value="512">
+        <label class="lbl" for="bTG">Token generation (TG)</label>
+        <input class="set-input" id="bTG" type="number" min="16" max="512" step="16" value="128">
+        <label class="lbl" for="bRep">Repetitions (Rep)</label>
+        <input class="set-input" id="bRep" type="number" min="1" max="5" step="1" value="3">
+        <p class="muted">The prompt is sized to about PP tokens; each run generates up to TG tokens. PL (parallel sequences) is 1 on this server.</p>
+      </div>
+      <div class="bench-note">Note: Test could run for up to 2–5 minutes for larger models and cannot be interrupted once started.</div>
+      <button id="bStart" type="button" class="bench-start">▶ Start Test</button>
+      <div id="bStatus" class="muted" style="margin-top:.5rem"></div>
+      <div class="bench-results-head">
+        <h3>Test Results</h3>
+        <button id="bClear" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg> Clear All</button>
+      </div>
+      <div id="bResults"><div class="side-empty">No results yet.</div></div>
+    </div>
+  </section>
+<section class="view hidden" id="view-settings">
+    <div class="page">
+      <h2><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Settings</h2>
+      <div class="card">
+        <h3>Model Initialization Settings</h3>
+        <div class="set-row">
+          <div><div class="set-label">Device Selection</div><div class="set-sub" id="sDeviceSel">CPU only — no hardware accelerators detected</div></div>
+        </div>
+        <div class="set-row-col">
+          <div class="set-label">Context Size</div>
+          <input id="sCtx" class="set-input" type="number" min="256" max="16384" step="256" value="1024">
+          <div class="set-sub">Model reload needed for changes to take effect.</div>
+        </div>
+        <button type="button" class="adv-toggle" id="advToggle" aria-expanded="false">Advanced Settings <span class="chev"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></span></button>
+        <div id="advBody" class="hidden">
+          <div class="kv"><span>Active / loaded model</span><b id="sModel">–</b></div>
+          <div class="kv"><span>llama-server binary</span><b id="sLlama">–</b></div>
+          <div class="kv"><span>AI engine</span><b id="sEngine">–</b></div>
+          <div class="kv"><span>Recommended model</span><b id="sRec">–</b></div>
+          <div class="btn-stack"><button id="sReloadModel" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 0 1 9-9 9.7 9.7 0 0 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.7 9.7 0 0 1-6.7-2.7L3 16"/><path d="M8 16H3v5"/></svg> Reload model now</button></div>
         </div>
       </div>
-    </div>
-
-    <!-- SSD IMAGE GALLERY TAB -->
-    <div id="tab-gallery" class="tab-view">
-      <div class="gallery-container">
-        <div class="gallery-toolbar" style="flex-wrap:wrap;gap:8px;">
-          <button class="btn-subtle" onclick="switchTab('editor'); loadEditorPicker();" title="Open the image editor">🖌️ Open image editor</button>
-          <input id="galleryPrompt" type="text" placeholder="Describe the brand-new image you want to generate..." style="flex:1;min-width:220px;" />
-          <select id="galleryStyle" style="max-width:180px;">
-            <option value="Realistic Photo">Realistic Photo</option>
-            <option value="Cyberpunk Neon">Cyberpunk Neon</option>
-            <option value="Cinematic 4K">Cinematic 4K</option>
-            <option value="Anime Art">Anime Art</option>
-            <option value="3D Unreal Render">3D Unreal Render</option>
-            <option value="Digital Oil Painting">Digital Oil Painting</option>
+      <div class="card">
+        <h3>Memory Settings</h3>
+        <div class="set-row">
+          <div><div class="set-label">Use Memory Lock</div><div class="set-sub">Force the system to keep the model in RAM rather than swapping or compressing it (llama <code>--mlock</code>).</div></div>
+          <label class="sw"><input type="checkbox" id="sMlock"><span class="track"></span></label>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label">Memory Mapping</div><div class="set-sub">Use memory-mapped files for faster model loading (off = <code>--no-mmap</code>).</div></div>
+          <label class="sw"><input type="checkbox" id="sMmap" checked><span class="track"></span></label>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label">Enable Weight Repacking</div><div class="set-sub">Faster prompt processing with minimal memory overhead when memory mapping is disabled. Token generation is unaffected (<code>--repack</code>).</div></div>
+          <label class="sw"><input type="checkbox" id="sRepack"><span class="track"></span></label>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Model Loading Settings</h3>
+        <div class="set-row">
+          <div><div class="set-label">Auto Offload/Load</div><div class="set-sub">Offload the model when the app goes to the background; it reloads on your next message.</div></div>
+          <label class="sw"><input type="checkbox" id="sOffload"><span class="track"></span></label>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label">Auto-Navigate to Chat</div><div class="set-sub">Jump to the chat screen when a model download starts.</div></div>
+          <label class="sw"><input type="checkbox" id="sAutoNav"><span class="track"></span></label>
+        </div>
+      </div>
+      <div class="card">
+        <h3>App Settings</h3>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Language</div><div class="set-sub">Interface &amp; voice base language.</div></div>
+          <select id="sLang" class="set-input" style="width:auto;margin-top:0">
+            <option value="en">English (EN)</option>
+            <option value="ne">नेपाली (NE)</option>
           </select>
-          <button class="btn-firehose" id="genStudioBtn" style="width:auto;" onclick="generateBrandNewImage()">⚡ Generate Brand-New Image</button>
         </div>
-        <div id="fluxRomBanner" style="margin-bottom:10px;padding:8px 12px;border-radius:8px;background:rgba(15,23,42,0.75);border:1px solid var(--border);font-size:0.78rem;color:#94a3b8;">Checking FLUX.1-schnell Pure ROM SSD status...</div>
-        <div id="studioResult" style="margin-bottom:12px;"></div>
-        <div id="galleryGrid" class="gallery-grid"></div>
-      </div>
-    </div>
-
-    <!-- IMAGE EDITOR TAB -->
-    <div id="tab-editor" class="tab-view">
-      <div class="editor-container">
-        <div class="editor-bar">
-          <input type="file" id="editorUpload" accept="image/*" onchange="uploadEditorImage(this.files[0])" style="max-width:220px;" />
-          <select id="editorPicker" onchange="selectEditorImage(this.value)" style="max-width:260px;">
-            <option value="">-- Pick from SSD Gallery --</option>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>Dark Mode</div><div class="set-sub">Saathi Pal lite always uses the dark theme.</div></div>
+          <label class="sw"><input type="checkbox" id="sDarkMode" checked disabled><span class="track"></span></label>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>Text-to-speech</div><div class="set-sub">Read assistant replies aloud automatically.</div></div>
+          <label class="sw"><input type="checkbox" id="sAutoSpeak"><span class="track"></span></label>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg>Voice input</div><div class="set-sub">Tap the mic in chat to dictate; speech is transcribed on your device by the browser.</div></div>
+          <label class="sw"><input type="checkbox" id="sVoiceIn" checked><span class="track"></span></label>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label">Spoken language</div><div class="set-sub" id="sSpokenSub">Auto-detect</div></div>
+          <select id="sSpokenLang" class="set-input" style="width:auto;margin-top:0">
+            <option value="auto">Auto-detect</option>
+            <option value="en-US">English (US)</option>
+            <option value="ne-NP">नेपाली (NP)</option>
           </select>
-          <button class="btn-subtle" onclick="undoEdit()">↩ Undo</button>
-          <button class="btn-subtle" onclick="redoEdit()">↪ Redo</button>
-          <button class="btn-subtle" onclick="useEditedAsSource()">🔁 Edit Result Again</button>
-          <a id="editorDownloadBtn" class="btn-subtle" href="#" download style="text-decoration:none;display:none;">⬇ Download</a>
         </div>
-
-        <div class="editor-bar">
-          <input id="editorCommand" type="text" placeholder="Type edit command (e.g. 'change background to a sunset beach', 'make it anime', 'upscale to 4K')..." style="flex:1;" />
-          <button class="btn-firehose" style="width:auto;" onclick="runImageEdit()">✨ Apply AI Edit</button>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2"/></svg>Hands-free voice</div><div class="set-sub">Talk with the model in chat and hear its replies: after a reply is read aloud, the mic opens for your next message.</div></div>
+          <label class="sw"><input type="checkbox" id="sHandsFree"><span class="track"></span></label>
         </div>
-
-        <div class="quick-edit-row">
-          <button class="btn-subtle" onclick="runImageEdit('make it black and white')">B&amp;W</button>
-          <button class="btn-subtle" onclick="runImageEdit('sepia filter')">Sepia</button>
-          <button class="btn-subtle" onclick="runImageEdit('add neon glow filter')">Neon Glow</button>
-          <button class="btn-subtle" onclick="runImageEdit('blur')">Blur</button>
-          <button class="btn-subtle" onclick="runImageEdit('sharpen')">Sharpen</button>
-          <button class="btn-subtle" onclick="runImageEdit('crop to square')">Crop Square</button>
-          <button class="btn-subtle" onclick="runImageEdit('rotate 90')">Rotate 90°</button>
-          <button class="btn-subtle" onclick="runImageEdit('mirror')">Mirror</button>
-          <button class="btn-subtle" onclick="runImageEdit(&quot;add text 'ARGON AI' in neon blue at the bottom&quot;)">Add Text</button>
-          <button class="btn-subtle" onclick="runImageEdit('upscale to 4K')">Upscale 4x</button>
-        </div>
-
-        <div id="editorStatus" class="sub-metric">Upload an image or pick one from ssd_images/ to start editing.</div>
-
-        <div class="split-wrap" id="splitWrap" style="display:none;">
-          <img id="editorBeforeImg" src="" alt="Original" />
-          <img id="editorAfterImg" class="split-after" src="" alt="Edited" />
-        </div>
-        <input id="splitSlider" class="split-slider" type="range" min="0" max="100" value="50" oninput="updateSplit(this.value)" style="display:none;" />
       </div>
-    </div>
-
-    <!-- SANDBOX & TERMINAL STUDIO TAB -->
-    <div id="tab-sandbox" class="tab-view">
-      <div class="sandbox-shell">
-        <div class="sandbox-head">
-          <div class="sandbox-modes" role="tablist" aria-label="Sandbox mode">
-            <button class="sandbox-mode active" id="sandboxModeCode" onclick="sandboxSetMode('code')" role="tab" aria-selected="true">🧪 Code</button>
-            <button class="sandbox-mode" id="sandboxModeTerm" onclick="sandboxSetMode('terminal')" role="tab" aria-selected="false">💻 Terminal</button>
-          </div>
-          <div class="sandbox-actions">
-            <button class="tpl-chip" onclick="loadSandboxTemplate('python')" title="Load a Python starter">⚡ Python</button>
-            <button class="tpl-chip" onclick="loadSandboxTemplate('snake')" title="Load a playable game">🐍 Snake</button>
-            <button class="tpl-chip" onclick="loadSandboxTemplate('terminal')" title="Switch to system terminal">💻 Shell</button>
-            <button class="tpl-chip" onclick="clearSandbox()" title="Clear editor &amp; output">🧹 Clear</button>
-            <button class="btn-firehose" id="sandboxRunBtn" onclick="runSandbox()" title="Run (Ctrl+Enter)">▶ Run <span class="kbd-hint" style="font-size:.66rem;opacity:.7;">⌘↵</span></button>
-          </div>
-        </div>
-
-        <div class="sandbox-body">
-          <section class="sandbox-pane">
-            <div class="pane-head">
-              <span class="file" id="sandboxFileName">main.py</span>
-              <span class="pane-meta" id="sandboxEditorMeta">python · utf-8</span>
-            </div>
-            <div class="editor-wrap">
-              <pre id="sandboxLineNums">1</pre>
-              <textarea id="sandboxEditor" spellcheck="false" autocomplete="off" autocapitalize="off"
-                oninput="sandboxUpdateLineNums()" onscroll="document.getElementById('sandboxLineNums').scrollTop=this.scrollTop;"
-                placeholder="# Python, HTML5/JS or a shell command — then Run (Ctrl+Enter)"></textarea>
-            </div>
-          </section>
-
-          <section class="sandbox-pane">
-            <div class="pane-head">
-              <span class="file">Output</span>
-              <span class="run-status idle" id="sandboxStatus">idle</span>
-              <div class="out-tabs">
-                <button class="out-tab active" id="outTabConsole" onclick="sandboxSetOutput('console')">Console</button>
-                <button class="out-tab" id="outTabPreview" onclick="sandboxSetOutput('preview')">Preview</button>
-              </div>
-            </div>
-            <pre id="sandboxConsole">Ready. Write code above and press Run — Python runs sandboxed, HTML renders live in Preview.</pre>
-            <iframe id="sandboxFrame" sandbox="allow-scripts" title="Live preview"></iframe>
-            <div class="term-row">
-              <span class="prompt" id="terminalPromptLabel">$</span>
-              <input id="terminalCmdInput" type="text" autocomplete="off" spellcheck="false"
-                placeholder="Run a read-only shell command…"
-                onkeydown="handleTerminalKey(event)" />
-            </div>
-          </section>
-        </div>
-
-        <div class="sandbox-templates" id="sandboxQuickCmds"></div>
+      <div class="card">
+        <h3>Speech recognition</h3>
+        <p class="muted" style="margin-top:0">Used by voice input and hands-free voice. Saathi Pal uses your browser's built-in engine — no separate model downloads.</p>
+        <div class="kv"><span>Engine</span><b id="sSrEngine">Browser speech recognition</b></div>
       </div>
-    </div>
-
-    <!-- VS CODE + ANTIGRAVITY IDE TAB -->
-    <div id="tab-ide" class="tab-view" style="height:100%;overflow:hidden;">
-      <div style="display:grid;grid-template-columns:230px 1fr 310px;grid-template-rows:1fr 210px;height:100%;width:100%;background:#1e1e1e;color:#d4d4d4;">
-        <!-- Left: Full-Device File Explorer -->
-        <div style="grid-row:1/3;background:#181818;border-right:1px solid #2d2d2d;display:flex;flex-direction:column;overflow:hidden;">
-          <div style="padding:8px 10px;border-bottom:1px solid #2d2d2d;display:flex;justify-content:space-between;align-items:center;font-size:0.75rem;font-weight:700;color:#9cdcfe;">
-            <span>📁 EXPLORER</span>
-            <div style="display:flex;gap:4px;">
-              <button class="btn-subtle" onclick="ideCreateFile()" title="New File" style="padding:2px 6px;font-size:0.72rem;">+📄</button>
-              <button class="btn-subtle" onclick="ideCreateFolder()" title="New Folder" style="padding:2px 6px;font-size:0.72rem;">+📁</button>
-              <button class="btn-subtle" onclick="ideLoadDir()" title="Refresh" style="padding:2px 6px;font-size:0.72rem;">🔄</button>
-            </div>
-          </div>
-          <div style="padding:6px;border-bottom:1px solid #2d2d2d;display:flex;gap:4px;">
-            <input id="idePathInput" type="text" style="flex:1;font-size:0.74rem;padding:4px 6px;background:#252526;border:1px solid #3c3c3c;color:#e2e8f0;" onkeydown="if(event.key==='Enter')ideLoadDir(this.value);" />
-            <button class="btn-subtle" onclick="ideGoUp()" title="Parent Folder" style="padding:3px 6px;font-size:0.72rem;">⬆️</button>
-          </div>
-          <div id="ideFileList" style="flex:1;overflow-y:auto;padding:4px;font-size:0.8rem;"></div>
+      <div class="card">
+        <h3>Internet Search</h3>
+        <p class="muted" style="margin-top:0">In chat, commands like <code>search …</code>, <code>maps …</code>, <code>wikipedia …</code> and <code>play …</code> open results in your browser — no API key needed, nothing leaves Saathi Pal.</p>
+      </div>
+      <div class="card">
+        <h3>API Settings</h3>
+        <div class="set-row-col">
+          <div class="set-label">Hugging Face Token</div>
+          <input id="hfToken" class="set-input" type="password" placeholder="hf_…" autocomplete="off">
+          <div class="set-sub">Set a token to access gated models from Hugging Face. Stored only on this device.</div>
         </div>
-
-        <!-- Center Top: Multi-Tab Code Editor -->
-        <div style="display:flex;flex-direction:column;overflow:hidden;border-right:1px solid #2d2d2d;">
-          <div style="display:flex;align-items:center;justify-content:space-between;background:#252526;border-bottom:1px solid #2d2d2d;padding-right:8px;">
-            <div id="ideTabs" style="display:flex;overflow-x:auto;flex:1;"></div>
-            <div style="display:flex;gap:6px;">
-              <button class="btn-subtle" onclick="ideSaveActive()" style="padding:3px 9px;font-size:0.74rem;">💾 Save (Ctrl+S)</button>
-              <button class="btn-subtle" onclick="ideRunActiveFile()" style="padding:3px 9px;font-size:0.74rem;background:#065f46;color:#ecfdf5;border-color:#10b981;">▶️ Run File</button>
-            </div>
-          </div>
-          <div style="flex:1;display:flex;overflow:hidden;position:relative;">
-            <pre id="ideLineNums" style="margin:0;padding:10px 8px;background:#1e1e1e;color:#858585;font-family:ui-monospace,Consolas,monospace;font-size:0.84rem;line-height:1.5;text-align:right;user-select:none;border-right:1px solid #2d2d2d;min-width:42px;overflow:hidden;">1</pre>
-            <textarea id="ideEditor" spellcheck="false" style="flex:1;background:#1e1e1e;color:#d4d4d4;border:none;outline:none;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:0.84rem;line-height:1.5;resize:none;white-space:pre;overflow:auto;" oninput="ideOnEdit()" onkeyup="ideUpdateCursor()" onclick="ideUpdateCursor()" onscroll="document.getElementById('ideLineNums').scrollTop=this.scrollTop;"></textarea>
-          </div>
-          <div id="ideStatusBar" style="padding:3px 10px;background:#007acc;color:#ffffff;font-size:0.72rem;display:flex;justify-content:space-between;">
-            <span id="ideActivePath">No file open</span>
-            <span id="ideCursorPos">Ln 1, Col 1</span>
-          </div>
+        <div class="set-row">
+          <div><div class="set-label">Use HF Token</div><div class="set-sub">Send the token when downloading models. Disable if token is causing authentication issues.</div></div>
+          <label class="sw"><input type="checkbox" id="sUseHf"><span class="track"></span></label>
         </div>
-
-        <!-- Right: Antigravity AI Agent + Live Preview -->
-        <div style="grid-row:1/3;background:#181818;display:flex;flex-direction:column;overflow:hidden;">
-          <div style="padding:6px 8px;background:#252526;border-bottom:1px solid #2d2d2d;display:flex;gap:6px;">
-            <button class="btn-subtle" id="ideRightAiBtn" onclick="ideSwitchRight('ai')" style="flex:1;font-size:0.75rem;background:#094771;color:#fff;">🤖 Agent</button>
-            <button class="btn-subtle" id="ideRightPrevBtn" onclick="ideSwitchRight('preview')" style="flex:1;font-size:0.75rem;">🌐 Live Preview</button>
-          </div>
-          <div id="ideAiPane" class="agent-pane">
-            <div class="agent-modes" role="tablist" aria-label="Agent mode">
-              <button class="agent-mode active" data-mode="auto" role="tab" aria-selected="true"
-                      onclick="agentSetMode('auto')" title="Plan, edit and run automatically">🤖 Auto</button>
-              <button class="agent-mode" data-mode="turbo" role="tab" aria-selected="false"
-                      onclick="agentSetMode('turbo')" title="Apply immediately with minimal narration">⚡ Turbo</button>
-              <button class="agent-mode" data-mode="review" role="tab" aria-selected="false"
-                      onclick="agentSetMode('review')" title="Propose a diff and wait for approval">🔍 Request review</button>
-            </div>
-            <div class="agent-chips">
-              <button class="agent-chip" onclick="agentQuick('review this file')" title="Static review of the open file">🔎 Review</button>
-              <button class="agent-chip" onclick="agentQuick('add tests')" title="Write a unittest file for this module">🧪 Tests</button>
-              <button class="agent-chip" onclick="agentQuick('add docstrings')" title="Insert missing docstrings">📝 Docstrings</button>
-              <button class="agent-chip" onclick="agentQuick('clean up formatting')" title="Normalise whitespace and line endings">🧹 Clean</button>
-              <button class="agent-chip" onclick="agentQuick('run it')" title="Execute the open file">▶ Run</button>
-            </div>
-            <div id="agentTranscript" class="agent-transcript">
-              <div class="agent-empty">
-                <strong>Agent ready.</strong><br>
-                It reads the open file, performs a real operation and shows you the diff.
-                No model weights are installed, so it works from parsers and the recipe library — never guesses.
-              </div>
-            </div>
-            <div id="agentReview" class="agent-review" style="display:none;">
-              <div class="agent-review-head">Proposed changes <span id="agentReviewMeta"></span></div>
-              <pre id="agentDiff" class="agent-diff"></pre>
-              <div class="agent-review-actions">
-                <button class="agent-apply" onclick="agentApprove()">✅ Apply</button>
-                <button class="agent-discard" onclick="agentReject()">✕ Reject</button>
-              </div>
-            </div>
-            <div class="agent-compose">
-              <textarea id="agentPrompt" rows="2" spellcheck="false"
-                        placeholder="Ask the agent… e.g. “create utils.py with a retry decorator”"
-                        onkeydown="agentKey(event)"></textarea>
-              <button id="agentSend" class="agent-send" onclick="agentRun()" title="Send (Enter)">➤</button>
-            </div>
-          </div>
-          <div id="idePreviewPane" style="display:none;flex:1;flex-direction:column;overflow:hidden;padding:8px;">
-            <iframe id="idePreviewFrame" sandbox="allow-scripts" style="flex:1;width:100%;border:1px solid #2d2d2d;border-radius:8px;background:#ffffff;"></iframe>
-          </div>
+      </div>
+      <div class="card">
+        <h3>Local API server</h3>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/></svg>Serve the loaded model</div><div class="set-sub">Lets other apps use the loaded model through an OpenAI-compatible API (<code>/v1/chat/completions</code>, <code>/v1/models</code>). Requests wait their turn with your chats.</div></div>
+          <label class="sw"><input type="checkbox" id="sServeApi"><span class="track"></span></label>
         </div>
-
-        <!-- Bottom: Integrated Full-System Terminal -->
-        <div style="background:#0c0c0c;border-top:1px solid #2d2d2d;border-right:1px solid #2d2d2d;display:flex;flex-direction:column;overflow:hidden;">
-          <div style="padding:4px 10px;background:#181818;border-bottom:1px solid #2d2d2d;display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;">
-            <span style="color:#34d399;font-weight:700;">💻 TERMINAL (Full PC Access)
-              <button class="btn-subtle" onclick="switchTab('sandbox')" title="Open the sandbox &amp; terminal studio"
-                      style="margin-left:8px;padding:1px 7px;font-size:0.68rem;">🧪 Sandbox</button>
-            </span>
-            <span id="ideTermCwd" style="color:#94a3b8;font-family:ui-monospace,Consolas,monospace;"></span>
-          </div>
-          <pre id="ideTermOut" style="flex:1;margin:0;padding:8px 10px;overflow-y:auto;font-family:ui-monospace,Consolas,monospace;font-size:0.78rem;color:#d4d4d4;white-space:pre-wrap;"></pre>
-          <div style="display:flex;align-items:center;padding:4px 8px;border-top:1px solid #2d2d2d;background:#111;">
-            <span style="color:#34d399;font-family:ui-monospace,Consolas,monospace;font-size:0.8rem;margin-right:6px;">PS&gt;</span>
-            <input id="ideTermInput" type="text" placeholder="Type any command (e.g. dir, cd .., python script.py)..." style="flex:1;background:transparent;border:none;color:#e2e8f0;font-family:ui-monospace,Consolas,monospace;font-size:0.8rem;outline:none;" onkeydown="ideTermKey(event)" />
-          </div>
+        <div class="set-row-col">
+          <div class="set-label">Port</div>
+          <input id="sApiPort" class="set-input" type="text" value="8080" readonly>
+          <div class="set-sub">Set at launch with <code>ARGON_PORT</code>.</div>
+        </div>
+        <div class="set-row">
+          <div><div class="set-label">Allow other devices on the network</div><div class="set-sub">Off = only this device (loopback) can call the API.</div></div>
+          <label class="sw"><input type="checkbox" id="sAllowNet"><span class="track"></span></label>
+        </div>
+        <div class="set-row-col">
+          <div class="set-label">API key</div>
+          <input id="apiKey" class="set-input" type="password" placeholder="No key set" autocomplete="off">
+          <div class="set-sub" id="sApiKeyState">No key: any app that can reach the server can use it, except browser pages.</div>
+        </div>
+        <div class="kv"><span>This server</span><b id="sOrigin">–</b></div>
+        <div class="kv"><span>Access token</span><b id="sToken">–</b></div>
+      </div>
+      <div class="card">
+        <h3>Export Options</h3>
+        <div class="set-row">
+          <div><div class="set-label"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>Export chats</div><div class="set-sub">Download all chats and messages as one JSON backup file.</div></div>
+          <button id="sExportChats" type="button" class="ghost">Export</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Device &amp; usage</h3>
+        <div class="kv"><span>Server RAM (this app)</span><b id="sRss">–</b></div>
+        <div class="kv"><span>Device RAM (real)</span><b id="sRam">–</b></div>
+        <div class="kv"><span>Device storage</span><b id="sStorage">–</b></div>
+        <div class="kv"><span>App files on storage</span><b id="sAppSize">–</b></div>
+        <div class="kv"><span>Chat history</span><b id="sChats">–</b></div>
+        <div class="kv"><span>Personal memories</span><b id="sMem">–</b></div>
+        <div class="kv"><span>Uptime</span><b id="sUptime">–</b></div>
+      </div>
+      <div class="card">
+        <h3>Model</h3>
+        <p class="muted" style="margin-top:0">Download or switch the AI model in its own section.</p>
+        <div class="btn-stack"><button id="sGoModels" type="button"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg> Open Models</button></div>
+      </div>
+      <div class="card" id="settingsPersonal">
+        <h3><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>Personal Intelligence</h3>
+        <p class="muted" style="margin-top:0">What Saathi Pal knows about you — saved <b>only on this device</b> in the local database, never uploaded. The chat uses it (greetings with your name, answers like “what do you remember?”, and as context for the model). Delete anything, any time. The same section also has its own page.</p>
+        <label for="sPName">Your name</label>
+        <input class="text-input" id="sPName" type="text" placeholder="e.g. Suman" autocomplete="off">
+        <label for="sPAbout">About you</label>
+        <textarea class="text-input" id="sPAbout" rows="3" placeholder="e.g. I live in Pokhara. I prefer short answers. I am learning Python."></textarea>
+        <div class="btn-stack"><button id="sPSave" type="button">Save profile</button></div>
+        <label for="sPMemText">Teach Saathi Pal something</label>
+        <div class="rowline">
+          <input class="text-input grow" id="sPMemText" type="text" placeholder="e.g. My birthday is in June" autocomplete="off">
+          <button id="sPMemAdd" type="button"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg> Add</button>
+        </div>
+        <div id="sPMemList" style="margin-top:.6rem"></div>
+        <div class="btn-stack"><button id="sPForgetAll" class="danger ghost" type="button">Forget everything about me</button></div>
+        <p class="muted" style="margin-bottom:0">In chat you can also say <code>my name is …</code>, <code>remember that I …</code>, <code>what do you remember?</code> or <code>forget everything</code>.</p>
+      </div>
+      <div class="card">
+        <h3>Pals, App Info &amp; Benchmark</h3>
+        <div class="btn-stack">
+          <button id="sGoPals" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg> Pals</button>
+          <button id="sGoGen" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M2 14h4M10 8h4M18 16h4"/></svg> Generation Settings (global)</button>
+          <button id="sGoInfo" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg> App Info</button>
+          <button id="sGoBenchmark" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg> Benchmark</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Data controls</h3>
+        <div class="btn-stack">
+          <button id="sClearChats" class="danger ghost" type="button">Delete all chat history</button>
+          <button id="sForgetPersonal" class="danger ghost" type="button">Forget all personal data</button>
         </div>
       </div>
     </div>
+  </section>
+</main>
+<div class="backdrop hidden" id="palsSheet">
+  <div class="sheet">
+    <div class="sheet-head"><h3>Pals</h3><button type="button" class="ghost" id="palsSheetClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <div class="seg pal-tabs"><button type="button" id="pickerTabPals" class="seg-on">Pals</button><button type="button" id="pickerTabModels">Models</button></div>
+    <div id="pickerModelsList" class="hidden"></div>
+    <div id="palsSheetList"></div>
+  </div>
+</div>
 
-    <!-- SSD VIDEO AI STUDIO TAB -->
-    <div id="tab-video" class="tab-view">
-      <div class="gallery-container">
-        <div class="lab-panel" style="padding:14px;">
-          <div class="card-row">
-            <span class="card-label">🎬 SSD Video AI Studio (30 GB SSD ROM Budget)</span>
-            <span id="videoQuotaText" class="sub-metric">Used: 0.00 GB / 30.0 GB</span>
-          </div>
-          <div class="progress-bar"><div class="progress-fill" id="videoQuotaBar"></div></div>
-          <div id="videoModelsList" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:8px;"></div>
-        </div>
-
-        <div class="gallery-toolbar" style="flex-wrap:wrap;gap:8px;">
-          <input id="videoPrompt" type="text" placeholder="Describe video (e.g. 'cyberpunk neon rain city, camera pan')..." style="flex:1;min-width:220px;" />
-          <select id="videoEngine" style="max-width:210px;">
-            <option value="auto">⚡ Auto (Best Available)</option>
-            <option value="1.3b">⚡ Wan2.1-1.3B (Fast Turbo)</option>
-            <option value="14b">👑 Wan2.1-14B (Cinema Master)</option>
-            <option value="i2v">🎬 60FPS I2V Motion Synth</option>
-          </select>
-          <select id="videoRes" style="max-width:130px;">
-            <option value="480x320">480x320</option>
-            <option value="640x360">640x360</option>
-          </select>
-          <button class="btn-firehose" style="width:auto;" onclick="runVideoGen()">🎬 Generate Video</button>
-        </div>
-
-        <div id="videoStatus" class="sub-metric">Ready (99.9% Pure SSD ROM Mode).</div>
-        <div id="videoPlayerWrap" style="display:none;max-width:640px;">
-          <video id="videoPlayer" controls autoplay loop style="width:100%;border-radius:12px;border:1px solid var(--border);background:#000;"></video>
-          <img id="videoWebpPlayer" style="display:none;width:100%;border-radius:12px;border:1px solid var(--border);" />
-        </div>
-        <div id="videoGrid" class="gallery-grid"></div>
-      </div>
-    </div>
-
-    <!-- AI BENCHMARK TAB -->
-    <div id="tab-benchmark" class="tab-view">
-      <div class="lab-container" style="max-width:1100px;">
-        <div class="lab-panel" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-          <span class="card-label" style="margin:0;">⚡ AI Benchmark (Fast / Balanced / Accurate)</span>
-          <button class="btn-subtle" onclick="runBenchmark('selected')" style="width:auto;padding:8px 14px;">Benchmark Selected Brain</button>
-          <button class="btn-firehose" onclick="runBenchmark('all')" style="width:auto;padding:8px 16px;">⚡ Benchmark All Installed Brains</button>
-        </div>
-        <div id="benchmarkGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:12px; margin-top:12px;">
-          <div class="sub-metric">Click a benchmark button to measure live TTFT, Tokens/sec, ms/token, and Coding/Logic Accuracy.</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- SECURITY & BUG LAB TAB -->
-  </main>
-
-  <div id="sidebarOverlay" class="sidebar-overlay" onclick="closeSidebarOnMobile()"></div>
-
-  <div id="shareModal" class="models-modal" onclick="if(event.target===this)closeShare()">
-    <div class="models-panel" role="dialog" aria-modal="true" aria-label="Share chat">
-      <header class="models-head">
-        <div>
-          <h2>🔗 Share chat</h2>
-          <p id="shareSub">Nothing is uploaded. Copy the transcript, download Markdown, or copy a link that reopens this chat on this machine.</p>
-        </div>
-        <button class="icon-btn" onclick="closeShare()" title="Close">✕</button>
-      </header>
-      <div class="share-body">
-        <textarea id="shareText" readonly spellcheck="false"></textarea>
-      </div>
-      <footer class="models-foot">
-        <span id="shareFootNote">Local-only export · 100% offline</span>
-        <div class="foot-actions">
-          <button class="btn-subtle" onclick="copyShare()">📋 Copy</button>
-          <button class="btn-subtle" onclick="downloadShare()">⬇ Markdown</button>
-          <button class="btn-subtle" onclick="copyShareLink()">🔗 Copy link</button>
-        </div>
-      </footer>
+<div class="backdrop hidden" id="editPalSheet">
+  <div class="sheet">
+    <div class="sheet-head"><h3 id="epTitle">Edit Pal</h3><button type="button" class="ghost" id="epClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <label class="lbl" for="epName">Name</label>
+    <input class="text-input" id="epName" type="text" placeholder="e.g. Pip" autocomplete="off">
+    <label class="lbl" for="epSystem">Personality (system prompt)</label>
+    <textarea class="text-input" id="epSystem" rows="4" placeholder="How should this pal behave and reply?"></textarea>
+    <div class="sheet-sec">Greeting</div>
+    <label class="lbl" for="epGreeting">Greeting message</label>
+    <textarea class="text-input" id="epGreeting" rows="2" placeholder="What should this pal say on an empty chat?"></textarea>
+    <div class="sheet-sec">Suggested prompts</div>
+    <div id="epPrompts"></div>
+    <div class="btn-stack"><button id="epAddPrompt" type="button" class="ghost"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg> Add prompt</button></div>
+    <div class="sheet-sec">Color</div>
+    <div id="epColors" style="display:flex;gap:.6rem;flex-wrap:wrap"></div>
+    <div class="sheet-sec">Talents</div>
+    <div class="set-row"><span><span class="set-label">HTML preview</span><span class="set-sub">Render HTML documents inline in chat</span></span><label class="sw"><input type="checkbox" id="epTalHtml"><span class="track"></span></label></div>
+    <div class="set-row"><span><span class="set-label">Math expressions</span><span class="set-sub">Evaluate mathematical expressions</span></span><label class="sw"><input type="checkbox" id="epTalMath" checked><span class="track"></span></label></div>
+    <div class="set-row"><span><span class="set-label">Date &amp; time</span><span class="set-sub">Get the current date and time</span></span><label class="sw"><input type="checkbox" id="epTalDate" checked><span class="track"></span></label></div>
+    <div class="set-row"><span><span class="set-label">Web search</span><span class="set-sub">Answer with a live web search (browser opens the results)</span></span><label class="sw"><input type="checkbox" id="epTalWeb" checked><span class="track"></span></label></div>
+    <div class="set-row"><span><span class="set-label">Read web page</span><span class="set-sub">Read the full content of a web page (fetched on this device)</span></span><label class="sw"><input type="checkbox" id="epTalRead" checked><span class="track"></span></label></div>
+    <div class="sheet-sec">Generation Settings</div>
+    <div class="btn-stack"><button id="epGenBtn" type="button" class="ghost" style="justify-content:center">Configure Generation Settings</button></div>
+    <div class="muted" id="epGenHint" style="margin-top:.3rem;text-align:center"></div>
+    <div class="sheet-foot">
+      <button id="epDelete" type="button" class="danger ghost hidden"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg> Delete Pal</button>
+      <span class="grow"></span>
+      <button id="epCancel" type="button" class="ghost">Cancel</button>
+      <button id="epSave" type="button">Save</button>
     </div>
   </div>
+</div>
 
-  <div id="settingsModal" class="models-modal" onclick="if(event.target===this)closeSettings()">
-    <div class="models-panel settings-panel" role="dialog" aria-modal="true" aria-label="Settings">
-      <header class="models-head">
-        <div>
-          <h2>⚙️ Settings</h2>
-          <p>Everything runs on this machine — no account, no upload, no telemetry.</p>
-        </div>
-        <button class="icon-btn" onclick="closeSettings()" title="Close (Esc)">✕</button>
-      </header>
-      <div class="settings-layout">
-        <nav class="settings-nav" aria-label="Settings sections">
-          <button class="settings-tab active" data-pane="benchmark" onclick="settingsTab('benchmark')">⚡ Benchmark</button>
-          <button class="settings-tab" data-pane="engine" onclick="settingsTab('engine')">🧠 Engine</button>
-          <button class="settings-tab" data-pane="security" onclick="settingsTab('security')">🛡️ Security</button>
-          <button class="settings-tab" data-pane="workspace" onclick="settingsTab('workspace')">🗂 Workspace</button>
-        </nav>
-        <div class="settings-body">
-          <section id="setPane-benchmark" class="settings-pane active">
-            <div id="setBenchCards" class="set-cards">
-              <div class="set-card"><span class="set-card-label">Accuracy</span><span class="set-card-value" id="setAcc">—</span></div>
-              <div class="set-card"><span class="set-card-label">Latency</span><span class="set-card-value" id="setLat">—</span></div>
-              <div class="set-card"><span class="set-card-label">Knowledge</span><span class="set-card-value" id="setTopics">—</span></div>
-              <div class="set-card"><span class="set-card-label">Recipes</span><span class="set-card-value" id="setRecipes">—</span></div>
-            </div>
-            <div class="set-actions">
-              <button class="btn-subtle" id="setBenchRun" onclick="settingsRunBenchmark()">▶ Run benchmark</button>
-              <button class="btn-subtle" onclick="closeSettings(); switchTab('benchmark'); loadBenchmarkModels();">📊 Full benchmark view</button>
-              <span class="set-note" id="setBenchStatus">18 deterministic checks · offline</span>
-            </div>
-            <div id="setChecks" class="set-checks"><div class="set-note">Loading checks…</div></div>
-          </section>
-          <section id="setPane-engine" class="settings-pane">
-            <div id="setEngine" class="set-rows"><div class="set-note">Loading…</div></div>
-            <div class="set-actions">
-              <button class="btn-subtle" onclick="closeSettings(); openModels();">🧠 Manage models</button>
-              <button class="btn-subtle" onclick="closeSettings(); newChat();">✦ New chat</button>
-            </div>
-          </section>
-          <section id="setPane-workspace" class="settings-pane">
-            <div id="setWorkspace" class="set-rows"><div class="set-note">Loading…</div></div>
-          </section>
-          <section id="setPane-security" class="settings-pane">
-            <div class="set-note" style="margin-bottom:10px;">
-              Everything here runs on this machine: device audit, the offline CVE vault and the
-              source scanner. Nothing is uploaded.
-            </div>
-      <div class="lab-container">
-        <div class="lab-panel">
-          <div class="card-label">1. Local Device Security Auditor (100% Offline)</div>
-          <button class="btn-firehose" onclick="runLaptopAudit()">🛡️ Audit My Laptop Security</button>
-          <div id="auditOutput" class="output-pre">Click "Audit My Laptop Security" to scan listening ports, firewall, admin privileges, and processes.</div>
-        </div>
-
-        <div class="lab-panel">
-          <div class="card-label">2. Offline CVE &amp; Bug Bounty Vault</div>
-          <div style="display:flex; gap:8px;">
-            <input id="cveQuery" type="text" placeholder="Search CVE / SQLi / XSS / Buffer Overflow..." style="flex:1;" />
-            <button class="btn-subtle" onclick="searchCVE()">Search</button>
-          </div>
-          <button class="btn-subtle" onclick="downloadCVE()">📥 Download CVE &amp; Security Datasets</button>
-          <div id="cveOutput" class="output-pre">Search the local SSD FTS5 Vault for vulnerability patterns &amp; fixes.</div>
-        </div>
-
-        <div class="lab-panel full">
-          <div class="card-label">3. Offline Code Vulnerability &amp; Bug Scanner (SAST)</div>
-          <textarea id="codeInput" class="code-editor" placeholder="Paste Python, JS, C/C++, or SQL code here to scan for vulnerabilities..."></textarea>
-          <div style="display:flex; gap:10px;">
-            <button class="btn-firehose" style="width:auto;" onclick="scanCode()">🔍 Scan Code for Bugs &amp; Vulnerabilities</button>
-            <button class="btn-subtle" onclick="patchCode()">🔧 Auto-Patch Code</button>
-          </div>
-          <div id="sastOutput" class="output-pre">SAST Severity Report &amp; Auto-Patch output will appear here.</div>
-        </div>
+<div class="backdrop hidden" id="genSheet">
+  <div class="sheet">
+    <div class="sheet-head"><h3 id="genTitle">Generation Settings</h3><button type="button" class="ghost" id="genClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <button type="button" class="inherit-banner hidden" id="genBanner"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> <span id="genBannerText">Inherited settings</span></button>
+    <div class="gen-cap">N PREDICT</div>
+    <div class="muted">Maximum number of tokens to generate. Set to Unlimited for no limit, or Custom to specify a value.</div>
+    <div class="seg" id="genNpSeg"><button type="button" id="genNpUnlim">Unlimited</button><button type="button" id="genNpCustom">Custom</button></div>
+    <div id="genNpNumWrap" class="hidden"><input class="text-input" id="genNpNum" type="number" min="1" max="8192" step="1" aria-label="Custom token limit"></div>
+    <div class="set-row" style="margin-top:.6rem"><span><span class="set-label" style="font-size:.82rem;letter-spacing:.06em">INCLUDE THINKING IN CONTEXT</span><span class="set-sub">Include AI thinking/reasoning parts in the context sent to the model. Disabling this can save context space. It might impact performance.</span></span><label class="sw"><input type="checkbox" id="genThink"><span class="track"></span></label></div>
+    <div id="genFields"></div>
+    <label class="lbl">Mirostat</label>
+    <div class="muted">Enable advanced control over response creativity. Set to 1 or 2 (smoother) for smart, real-time adjustments to randomness and coherence.</div>
+    <div class="seg" id="genMiroSeg"><button type="button" data-v="0">Off</button><button type="button" data-v="1">v1</button><button type="button" data-v="2">v2</button></div>
+    <div class="gen-cap">SEED</div>
+    <div class="muted">Set the random number generator seed. Useful for reproducible results</div>
+    <input class="text-input" id="genSeed" type="number" step="1" aria-label="Seed">
+    <div class="set-row" style="margin-top:.8rem"><span><span class="set-label" style="font-size:.82rem;letter-spacing:.06em">JINJA (GLOBAL)</span><span class="set-sub">Enable Jinja templating for chat formatting (global — applies at next model load). When enabled, uses Jinja-based chat template processing for better compatibility with modern models.</span></span><label class="sw"><input type="checkbox" id="genJinja"><span class="track"></span></label></div>
+    <div class="sheet-foot">
+      <button id="genResetBtn" type="button" class="ghost">Reset <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></button>
+      <div class="gen-reset-menu hidden" id="genResetMenu">
+        <button type="button" data-act="global">Reset to Global Defaults</button>
+        <button type="button" data-act="system">Reset to System Defaults</button>
+        <button type="button" data-act="clear" id="genResetClear">Clear Pal Settings</button>
       </div>
-          </section>
-        </div>
-      </div>
+      <span class="grow"></span>
+      <button id="genSave" type="button">Save</button>
     </div>
   </div>
-  <div id="modelsModal" class="models-modal" onclick="if(event.target===this)closeModels()">
-    <div class="models-panel" role="dialog" aria-modal="true" aria-label="Models">
-      <header class="models-head">
-        <div>
-          <h2>🧠 Brains &amp; models</h2>
-          <p id="modelsSub">Local GGUF files the studio can run. Nothing is uploaded anywhere.</p>
-        </div>
-        <button class="btn-subtle" onclick="downloadRecommendedModels()" style="white-space:nowrap;">⬇ Recommended (~5.5 GB)</button>
-        <button class="icon-btn" onclick="closeModels()" title="Close">✕</button>
-      </header>
-      <div id="modelsList" class="models-list">
-        <div class="models-empty">Loading model catalog…</div>
-      </div>
-      <footer class="models-foot">
-        <span id="modelsFootNote">Tip: <code>python download_models.py --recommended</code> fetches the ~5.5 GB starter set from a terminal.</span>
-        <button class="btn-subtle" onclick="refreshModels()">↻ Refresh</button>
-      </footer>
+</div>
+
+<div class="backdrop hidden" id="legalSheet">
+  <div class="sheet">
+    <div class="sheet-head"><h3 id="legalTitle">Privacy Policy</h3><button type="button" class="ghost" id="legalClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <div id="legalBody" class="muted" style="white-space:pre-wrap;line-height:1.6"></div>
+  </div>
+</div>
+
+<div class="backdrop hidden" id="modelInfoSheet">
+  <div class="sheet">
+    <div class="sheet-head"><h3 id="miTitle">Model</h3><button type="button" class="ghost" id="miClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <div id="miBody"></div>
+    <div class="sheet-foot"><span class="grow"></span><button id="miAction" type="button">Use model</button></div>
+  </div>
+</div>
+
+<div class="backdrop hidden ui-dialog-backdrop" id="uiDialog">
+  <div class="ui-dialog" role="alertdialog" aria-modal="true" aria-labelledby="uiDialogTitle">
+    <div class="ui-dialog-title" id="uiDialogTitle">Delete</div>
+    <div class="ui-dialog-msg" id="uiDialogMsg"></div>
+    <input id="uiDialogInput" class="text-input hidden" type="text" autocomplete="off">
+    <div class="ui-dialog-btns">
+      <button id="uiDialogNo" type="button" class="ghost">No</button>
+      <button id="uiDialogYes" type="button">Yes</button>
     </div>
   </div>
-  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+</div>
 
-  <div id="lightboxModal" class="lightbox-modal" onclick="closeFullscreen()">
-    <img id="lightboxImg" src="" alt="Fullscreen preview" />
-  </div>
+<div id="chatMenu" class="chat-menu hidden"></div>
+<div id="toast" class="toast"></div>
+<script>
+const $ = id => document.getElementById(id);
+/* ---------------- SVG icon set (stroke icons, currentColor) ---------------- */
+const svgIcon = paths => '<svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' + paths + '</svg>';
+const svgIconFill = paths => '<svg class="svg-ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">' + paths + '</svg>';
+const ICONS = {
+  chat: svgIcon('<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/>'),
+  chatPlus: svgIcon('<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/><path d="M12 8v6M9 11h6"/>'),
+  sparkles: svgIcon('<path d="M9.9 15.5A2 2 0 0 0 8.5 14.1L2.4 12.5a.5.5 0 0 1 0-1L8.5 9.9A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0z"/><path d="M5 3v4M3 5h4"/><path d="M19 17v4M17 19h4"/>'),
+  box: svgIcon('<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>'),
+  gear: svgIcon('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
+  info: svgIcon('<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>'),
+  x: svgIcon('<path d="M18 6 6 18M6 6l12 12"/>'),
+  plus: svgIcon('<path d="M12 5v14M5 12h14"/>'),
+  mic: svgIcon('<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>'),
+  audio: svgIcon('<path d="M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2"/>'),
+  volume: svgIcon('<path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>'),
+  send: svgIcon('<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>'),
+  arrowUp: svgIcon('<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>'),
+  chevD: svgIcon('<path d="m6 9 6 6 6-6"/>'),
+  chevR: svgIcon('<path d="m9 18 6-6-6-6"/>'),
+  chevL: svgIcon('<path d="m15 18-6-6 6-6"/>'),
+  trash: svgIcon('<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/>'),
+  pin: svgIcon('<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z"/>'),
+  pencil: svgIcon('<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>'),
+  copy: svgIcon('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+  eye: svgIcon('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>'),
+  mail: svgIcon('<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a2 2 0 0 1-2.06 0L2 7"/>'),
+  flag: svgIcon('<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>'),
+  refresh: svgIcon('<path d="M3 12a9 9 0 0 1 9-9 9.7 9.7 0 0 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.7 9.7 0 0 1-6.7-2.7L3 16"/><path d="M8 16H3v5"/>'),
+  branch: svgIcon('<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>'),
+  download: svgIcon('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>'),
+  upload: svgIcon('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>'),
+  moreH: svgIconFill('<circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/>'),
+  moreV: svgIconFill('<circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/>'),
+  stop: svgIconFill('<rect x="6" y="6" width="12" height="12" rx="2"/>'),
+  star: svgIconFill('<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/>'),
+};
 
-  <script>
-    let harvesterRunning = false;
-    let imageMode = false;
-    let currentBootId = null;
-    let chats = JSON.parse(localStorage.getItem('argon_chats') || '[]');
-    let currentChatId = null;
-    const pendingChats = new Set();
+const box = $('chatBox'), form = $('composer'), input = $('promptInput'), sendBtn = $('sendBtn');
+let controller = null, sending = false;
+const WELCOME_HTML = box.innerHTML;   // captured so "new chat" can reset without a reload
+let renderedChatId = null;            // chat whose messages are currently in the DOM
+let currentChatId = null, chatsCache = [];
+try { const saved = localStorage.getItem('argon_lite_chat'); if (saved) currentChatId = parseInt(saved, 10) || null; } catch (_) {}
 
-    const promptInput = document.getElementById('promptInput');
-    promptInput.addEventListener('input', () => {
-      promptInput.style.height = 'auto';
-      promptInput.style.height = Math.min(promptInput.scrollHeight, 180) + 'px';
-    });
-    promptInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        sendMessage(e);
-      }
-    });
+function fmtUptime(s) {
+  s = s || 0;
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm';
+  return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+}
+function fmtTime(ts) {
+  try { return new Date(ts * 1000).toLocaleString([], {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}); }
+  catch (_) { return ''; }
+}
+function fmtMB(v) { return v == null ? '–' : Math.round(v) + ' MB'; }
+function fmtBytes(v) {
+  if (v == null) return '–';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0, n = v;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
+}
+function fmtRam(s) {
+  const t = s.ram_total_mb ?? s.ram_mb_detected, u = s.ram_used_mb;
+  if (t == null) return '–';
+  if (u == null) return fmtMB(t) + ' total';
+  return fmtBytes(u * 1048576) + ' / ' + fmtBytes(t * 1048576) + ' (' + Math.round(u / t * 100) + '%)';
+}
 
-    function toggleSidebar() {
-      const sb = document.getElementById('sidebar');
-      const openBtn = document.getElementById('openSidebarBtn');
-      const overlay = document.getElementById('sidebarOverlay');
-      if (!sb) return;
-      const collapsed = sb.classList.toggle('collapsed');
-      if (openBtn) openBtn.style.display = collapsed ? 'flex' : 'none';
-      const overlayOn = !collapsed && window.innerWidth <= 820;
-      if (overlay) overlay.classList.toggle('show', overlayOn);
-      document.body.classList.toggle('sidebar-open', overlayOn);
-    }
+/* Device info & usage: vertical expand-down section (choice remembered) */
+(function initUsageToggle() {
+  const btn = $('usageToggle'), body = $('usageBody');
+  if (!btn || !body) return;
+  const setOpen = open => {
+    body.classList.toggle('hidden', !open);
+    btn.classList.toggle('open', open);
+    btn.setAttribute('aria-expanded', String(open));
+    try { localStorage.setItem('saathi_usage_open', open ? '1' : '0'); } catch (_) {}
+  };
+  let initial = false;
+  try { initial = localStorage.getItem('saathi_usage_open') === '1'; } catch (_) {}
+  setOpen(initial);
+  btn.onclick = () => setOpen(body.classList.contains('hidden'));
+})();
+async function refreshStatus() {
+  let s = null;
+  try { s = await (await fetch('/api/status')).json(); } catch (_) {}
+  if (!s) { $('modelPill').textContent = '⚠ server offline'; return; }
+  const modelName = s.model_loaded || (s.installed && s.installed[0]) || null;
+  const shownFile = s.model_loaded || modelName;
+  const shownName = shownFile ? (modelNameByFile[shownFile] || shownFile) : null;
+  $('modelPill').textContent = s.model_loaded ? shownName
+    : (shownName ? shownName + ' · tap to choose' : 'Choose model');
+  const ramTotal = s.ram_total_mb ?? s.ram_mb_detected, ramUsed = s.ram_used_mb;
+  const stg = s.storage || {};
+  $('uRss').textContent = fmtMB(s.server_rss_mb);
+  $('uRam').textContent = fmtRam(s);
+  $('uStorage').textContent = stg.total_bytes ? fmtBytes(stg.used_bytes) + ' / ' + fmtBytes(stg.total_bytes) : '–';
+  $('uModel').textContent = modelName || 'none (instant)';
+  $('uChats').textContent = (s.history_chats || 0) + ' chats';
+  $('uUptime').textContent = fmtUptime(s.uptime_s);
+  $('ramBarFill').style.width = (ramTotal && ramUsed != null ? Math.min(100, ramUsed / ramTotal * 100) : 0) + '%';
+  $('storageFill').style.width = (stg.total_bytes ? Math.min(100, stg.used_bytes / stg.total_bytes * 100) : 0) + '%';
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set('sRss', fmtMB(s.server_rss_mb));
+  set('sRam', fmtRam(s));
+  set('sStorage', stg.total_bytes ? fmtBytes(stg.used_bytes) + ' used · ' + fmtBytes(stg.free_bytes) + ' free / ' + fmtBytes(stg.total_bytes) : '–');
+  set('sAppSize', 'Models ' + fmtBytes(stg.models_bytes || 0) + ' · chats DB ' + fmtBytes(stg.db_bytes || 0) + ' · knowledge ' + fmtBytes(stg.kb_bytes || 0));
+  const sPathEl = $('sStorage'); if (sPathEl && stg.path) sPathEl.title = stg.path;
+  set('sModel', s.model_loaded || modelName || 'none downloaded');
+  set('sRec', s.recommended_model || '–');
+  set('sLlama', s.llama_binary ? 'found' : 'not found');
+  set('sEngine', s.engine || '—');
+  set('infoModel', s.model_loaded || s.selected || 'none (instant replies)');
+  set('infoEngine', s.engine === 'instant' ? 'instant mode — no engine found (see setup scripts)' : (s.engine || 'llama-server') + ' ✓');
+  set('infoKb', s.kb_facts ? (s.kb_facts.toLocaleString() + ' facts') : '–');
+  set('infoLlama', s.llama_version ? 'llama.cpp ' + s.llama_version
+      : (s.llama_binary || s.llama_cpp_local ? 'llama.cpp (engine found)' : 'llama.cpp — engine not found'));
+  set('sChats', (s.history_chats || 0) + ' chats · ' + (s.history_messages || 0) + ' messages');
+  set('sMem', (s.personal_memories || 0) + ' memories');
+  set('sUptime', fmtUptime(s.uptime_s));
+  set('sOrigin', location.origin);
+}
 
-    /* Search chats sits between the Tools drawer and Recent chats. It shows as a compact
-       row first and only turns into a real text field when tapped, so the rail stays tidy
-       on phones and the list never gets pushed around by a focused input. */
-    function focusChatSearch() {
-      const field = document.getElementById('chatSearchField');
-      const btn = document.getElementById('chatSearchBtn');
-      if (!field) return;
-      field.style.display = '';
-      if (btn) btn.style.display = 'none';
-      const input = document.getElementById('chatSearchInput');
-      if (input) { focusNoJump(input); try { input.select(); } catch (e) {} }
-    }
-    function blurChatSearch() {
-      const field = document.getElementById('chatSearchField');
-      const btn = document.getElementById('chatSearchBtn');
-      const input = document.getElementById('chatSearchInput');
-      const empty = !input || !input.value.trim();
-      if (!field) return;
-      if (empty) {
-        field.style.display = 'none';
-        if (btn) btn.style.display = '';
-      }
-    }
+/* ---------------- views & sidebar drawer ---------------- */
+const VIEW_TITLES = {
+  chat: 'Saathi Pal — offline AI chat',
+  personal: 'Personal Intelligence — Saathi Pal',
+  models: 'Models — Saathi Pal',
+  settings: 'Settings — Saathi Pal',
+  info: 'App Info — Saathi Pal',
+  benchmark: 'Benchmark — Saathi Pal',
+  pals: 'Pals — Saathi Pal',
+  plus: 'Saathi Pal Plus',
+};
+function showView(name) {
+  // One URL per section (/, /personal, /models, /settings): the server
+  // serves this page for each path and we reveal the matching section.
+  // Sidebar links are plain <a href> navigations, exactly like a website.
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('hidden', v.id !== 'view-' + name));
+  const parentView = name === 'personal' ? 'settings' : name;
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === parentView));
+  document.title = VIEW_TITLES[name] || VIEW_TITLES.chat;
+  closeDrawer();
+  if (name === 'models') loadModels();
+  if (name === 'personal') loadPersonal();
+  if (name === 'settings') { refreshStatus(); loadPersonal(); }
+  if (name === 'benchmark') loadBenchmark();
+  if (name === 'info') refreshStatus();
+  if (name === 'pals') loadPals();
+  if (name === 'plus') refreshPlus();
+  if (name === 'chat') box.scrollTop = box.scrollHeight;
+}
+function openDrawer() { $('sidebar').classList.add('open'); $('scrim').classList.add('show'); }
+function closeDrawer() { $('sidebar').classList.remove('open'); $('scrim').classList.remove('show'); }
+$('drawerBtn').onclick = openDrawer;
 
-    /* Focusing an input scrolls its scroll container so the caret is visible — on a phone
-       that could slide the whole rail (brand + New chat) out of view. Always ask for an
-       instant, minimal scroll instead, so pressing New chat cannot "scroll the sidebar". */
-    function focusNoJump(el) {
-      if (!el || typeof el.focus !== 'function') return;
-      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (err) {} }
-    }
+/* ---------------- top pill: choose/switch model ---------------- */
+const modelPillBtn = $('modelPill');
+if (modelPillBtn) modelPillBtn.onclick = () => navigateTo('/models');
 
-    /* Esc in the search box clears the filter and folds the row back to a button */
-    document.addEventListener('keydown', (e) => {
-      const input = e.target;
-      if (!input || input.id !== 'chatSearchInput' || e.key !== 'Escape') return;
-      e.stopPropagation();
-      input.value = '';
-      try { filterHistory(''); } catch (err) {}
-      blurChatSearch();
-      input.blur();
-    });
-
-    function toggleToolsDrawer(force) {
-      const drawer = document.getElementById('toolsDrawer');
-      const toggle = document.getElementById('toolsToggle');
-      if (!drawer) return;
-      const open = typeof force === 'boolean' ? force : drawer.classList.contains('closed');
-      drawer.classList.toggle('closed', !open);
-      if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-      try { localStorage.setItem('argon_tools_open', open ? '1' : '0'); } catch (e) {}
-    }
-
-    let modelsPoll = null;   // hoisted: /models can be applied during boot
-    let layoutPhone = null;  // hoisted: syncLayoutMode() runs during boot
-    const TAB_URL = {
-      chat: '/chat', ide: '/ide', gallery: '/gallery', editor: '/editor',
-      video: '/video', benchmark: '/benchmark', sandbox: '/sandbox'
+/* ---------------- model upload (.gguf) ---------------- */
+const uploadModelBtn = $('uploadModelBtn'), modelFileInput = $('modelFileInput'), uploadStatusEl = $('uploadStatus');
+if (uploadModelBtn && modelFileInput) {
+  uploadModelBtn.onclick = () => modelFileInput.click();
+  modelFileInput.onchange = () => {
+    const f = modelFileInput.files && modelFileInput.files[0];
+    modelFileInput.value = '';
+    if (!f) return;
+    if (!/\.gguf$/i.test(f.name)) { uploadStatusEl.textContent = 'Please choose a .gguf model file.'; return; }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/model/upload');
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(f.name));
+    xhr.upload.onprogress = ev => {
+      uploadModelBtn.innerHTML = ev.lengthComputable
+        ? ICONS.upload + ' Uploading… ' + Math.round(ev.loaded / ev.total * 100) + '%'
+        : ICONS.upload + ' Uploading…';
     };
-    const URL_TAB = Object.fromEntries(Object.entries(TAB_URL).map(([k, v]) => [v, k]));
-    const NAV_TITLE = {
-      chat: 'Chat', ide: 'Code IDE', gallery: 'Gallery', editor: 'Image editor',
-      video: 'Video studio', benchmark: 'Benchmark', sandbox: 'Sandbox'
-    };
-    let routeSilent = false;
-
-    function pushRoute(path, replace = false) {
-      if (routeSilent) return;
-      if (location.pathname + location.search + location.hash === path) return;
+    const done = () => { uploadModelBtn.innerHTML = ICONS.upload + ' Upload a model (.gguf)'; };
+    xhr.onload = () => {
+      done();
+      let msg = 'Upload failed (HTTP ' + xhr.status + ')';
       try {
-        history[replace ? 'replaceState' : 'pushState']({ path }, '', path);
-      } catch (e) {}
-    }
+        const r = JSON.parse(xhr.responseText);
+        if (r.file) msg = '✓ Uploaded ' + r.file + ' — tap “Use this model” below.';
+        else if (r.error) msg = r.error;
+      } catch (_) {}
+      uploadStatusEl.textContent = msg;
+      loadModels(); refreshStatus();
+    };
+    xhr.onerror = () => { done(); uploadStatusEl.textContent = 'Upload failed — network error.'; };
+    uploadModelBtn.innerHTML = ICONS.upload + ' Uploading… 0%';
+    xhr.send(f);
+  };
+}
 
-    function setDocTitle(label) {
-      document.title = label ? `ARGON-OMEGA · ${label}` : 'ARGON-OMEGA | Offline AI';
-    }
+/* ---------------- sidebar open/close slider (desktop) ---------------- */
+const sbToggle = $('sbToggle');
+if (sbToggle) sbToggle.onclick = () => {
+  const collapsed = document.body.classList.toggle('sb-collapsed');
+  try { localStorage.setItem('saathi_sb_collapsed', collapsed ? '1' : '0'); } catch (_) {}
+};
+try {
+  if (localStorage.getItem('saathi_sb_collapsed') === '1') document.body.classList.add('sb-collapsed');
+} catch (_) {}
 
-    function currentTabName() {
-      const active = document.querySelector('.tab-view.active');
-      return active ? active.id.replace('tab-', '') : 'chat';
+/* ---------------- voice input (browser speech recognition) ----------------
+   Uses the browser's built-in voice models — zero download, phone-friendly.
+   (Buddy's PC stack used Vosk/Whisper + Piper voice models downloaded
+   separately; in this phone web app the browser engine gives the same
+   feature without the 40 MB+ model files. Buddy's stdlib voice.py and
+   language.py are in the repo for future server-side WAV handling.) */
+let recog = null, micListening = false;
+const micBtn = $('micBtn');
+if (micBtn) micBtn.onclick = () => {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { toast('Voice input needs Chrome or Edge browser'); return; }
+  if (micListening) { try { recog.stop(); } catch (_) {} return; }
+  recog = new SR();
+  recog.lang = spokenLang();
+  recog.interimResults = true;
+  recog.continuous = false;
+  recog.onstart = () => { micListening = true; micBtn.classList.add('listening'); };
+  recog.onend = () => { micListening = false; micBtn.classList.remove('listening'); };
+  recog.onerror = ev => toast('Voice input error: ' + (ev.error || 'unknown'));
+  recog.onresult = ev => {
+    let interim = '', final = '';
+    for (const r of ev.results) {
+      if (r.isFinal) final += r[0].transcript; else interim += r[0].transcript;
     }
-
-    function applyRoute() {
-      const path = location.pathname.replace(/\/$/, '') || '/';
-      const params = new URLSearchParams(location.search);
-      if (path === '/settings') {
-        const pane = params.get('tab') || 'benchmark';
-        switchTab(currentTabName(), null, { silent: true });
-        openSettings(pane, { silent: true });
-        setDocTitle('Settings');
-        return;
-      }
-      if (path === '/models') {
-        switchTab(currentTabName(), null, { silent: true });
-        openModels({ silent: true });
-        setDocTitle('Models');
-        return;
-      }
-      // only touch the modals when they are actually open: their helpers live further down
-      if (document.getElementById('settingsModal')?.classList.contains('open')) closeSettings({ silent: true });
-      if (document.getElementById('modelsModal')?.classList.contains('open')) closeModels({ silent: true });
-      const tab = URL_TAB[path];
-      if (tab) {
-        switchTab(tab, null, { silent: true });
-        setDocTitle(NAV_TITLE[tab]);
-        // /chat#chat-<id> re-opens that conversation (refresh, deep link, back/forward)
-        if (tab === 'chat' && /^#chat-/.test(location.hash)) openChatFromHash();
-      } else {
-        setDocTitle('');
-      }
+    const spoken = (final || interim).trim();
+    if (spoken) {
+      input.value = ((input.dataset.base || '') + ' ' + spoken).trim();
+      input.dispatchEvent(new Event('input'));
     }
+  };
+  input.dataset.base = input.value.trim();
+  try { recog.start(); } catch (_) { toast('Could not start microphone'); }
+};
 
-    function switchTab(name, btn, opts) {
-      const silent = !!(opts && opts.silent) || routeSilent;
-      document.querySelectorAll('.tab-view').forEach(el => el.classList.remove('active'));
-      document.querySelectorAll('.tool-nav-btn, .tool-strip-btn, .side-tool, .tools-item').forEach(el => {
-        el.classList.remove('active');
-        if (el.hasAttribute('aria-current')) el.removeAttribute('aria-current');
+/* ---------------- auto-speak replies (Settings) ---------------- */
+const autoSpeakBox = $('sAutoSpeak');
+if (autoSpeakBox) {
+  try { autoSpeakBox.checked = localStorage.getItem('saathi_autospeak') === '1'; } catch (_) {}
+  autoSpeakBox.onchange = () => {
+    try { localStorage.setItem('saathi_autospeak', autoSpeakBox.checked ? '1' : '0'); } catch (_) {}
+    if (!autoSpeakBox.checked && 'speechSynthesis' in window) { speechSynthesis.cancel(); speaking = false; }
+  };
+}
+function autoSpeakOn() { return !!(autoSpeakBox && autoSpeakBox.checked); }
+$('drawerClose').onclick = closeDrawer;
+$('scrim').onclick = closeDrawer;
+/* In-place navigation: the URL changes (pushState, real paths like
+   /personal) and the section swaps — the page and the sidebar history
+   are NOT reloaded/refetched. Direct loads & refreshes still work
+   because the server serves the app for every section URL, and
+   back/forward are handled via popstate below. */
+function routeFromPath(path) {
+  if (path === '/personal') return {view: 'personal', chatId: null};
+  if (path === '/models') return {view: 'models', chatId: null};
+  if (path === '/settings') return {view: 'settings', chatId: null};
+  if (path === '/info') return {view: 'info', chatId: null};
+  if (path === '/benchmark') return {view: 'benchmark', chatId: null};
+  if (path === '/pals') return {view: 'pals', chatId: null};
+  if (path === '/plus') return {view: 'plus', chatId: null};
+  const m = path.match(/^\/chat\/(\d+)$/);
+  return {view: 'chat', chatId: m ? (parseInt(m[1], 10) || null) : null};
+}
+function applyRoute() {
+  const route = routeFromPath(location.pathname);
+  showView(route.view);
+  if (route.view === 'chat') {
+    if (route.chatId && route.chatId !== renderedChatId) openChat(route.chatId, false);
+    else if (!route.chatId && currentChatId && renderedChatId === null) openChat(currentChatId, false);
+  }
+}
+function navigateTo(path) {
+  if (location.pathname !== path) history.pushState({}, '', path);
+  applyRoute();
+}
+window.addEventListener('popstate', applyRoute);
+document.querySelectorAll('.nav-btn').forEach(a => a.addEventListener('click', e => {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return; // new tab: let the real URL work
+  const href = a.getAttribute('href') || '';
+  if (!href.startsWith('/')) return;   // external link: let the browser open it
+  e.preventDefault();
+  navigateTo(href);
+}));
+/* ---------------- random welcome suggestions ----------------
+   Every new chat shows 5 chips picked at random from this pool, so the
+   suggestions differ each time instead of the same fixed five. */
+const SUGGESTION_POOL = [
+  ['Hello', 'Hello'],
+  ['What is 17*24+9?', 'What is 17*24+9?'],
+  ['Capital of Nepal?', 'What is the capital of Nepal?'],
+  ['Explain photosynthesis', 'Explain photosynthesis in two lines'],
+  ['remember that I am learning Python', 'remember that I am learning Python'],
+  ['Time now?', 'What is the time now?'],
+  ['15% of 240?', 'What is 15% of 240?'],
+  ['Tell me a joke', 'Tell me a joke'],
+  ['Provinces in Nepal?', 'How many provinces are in Nepal?'],
+  ['Districts in Gandaki?', 'How many districts are in Gandaki Pradesh?'],
+  ['Area of a circle', 'What is the formula for the area of a circle?'],
+  ['Hello in Nepali', 'How do you say hello in Nepali?'],
+  ['Capital of Japan?', 'What is the capital of Japan?'],
+  ['Gravity, simply', 'Explain gravity in simple words'],
+  ['Haiku: Himalayas', 'Write a haiku about the Himalayas'],
+  ['Nepal population?', 'What is the population of Nepal?'],
+  ['Currency of Nepal?', 'What is the currency of Nepal?'],
+  ['2 to the power of 10?', 'What is 2 to the power of 10?'],
+  ['Study tip', 'Give me a useful study tip'],
+  ['Namaste!', 'Namaste! How are you?'],
+];
+function shuffledCopy(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; }
+  return a;
+}
+function paintWelcomeChips() {
+  if (typeof activePal === 'function' && activePal()) return;   // pal chats keep the pal's own prompts
+  const chips = box.querySelector('.chips[data-suggest="pool"]');
+  if (!chips) return;
+  chips.innerHTML = shuffledCopy(SUGGESTION_POOL).slice(0, 5)
+    .map(p => '<button class="chip" type="button" data-q="' + escH(p[1]) + '">' + escH(p[0]) + '</button>').join('');
+}
+function bindChips() {
+  document.querySelectorAll('.chip').forEach(c => c.onclick = () => { input.value = c.dataset.q; form.requestSubmit(); });
+}
+function showWelcome(text) {
+  if (text) box.innerHTML = '<div class="welcome">' + text + '</div>';
+  else {
+    const pal = activePal();
+    if (pal && (pal.greeting || (pal.prompts || []).length)) box.innerHTML = palWelcomeHtml(pal);
+    else if (pal) box.innerHTML = '';
+    else { box.innerHTML = WELCOME_HTML; paintWelcomeChips(); }
+  }
+  bindChips();
+  box.scrollTop = 0;
+}
+function newChat() {
+  try { localStorage.removeItem('argon_lite_chat'); } catch (_) {}
+  currentChatId = null; renderedChatId = null;
+  showWelcome();
+  navigateTo('/');
+  renderHistory();
+}
+$('sGoModels').onclick = () => navigateTo('/models');
+$('newChatBtn').onclick = newChat;
+/* ---------------- chat search: inline in the sidebar, above the chat list ---------------- */
+const chatSearchInput = $('chatSearch'), searchHintEl = $('searchHint'), searchClearBtn = $('searchClearBtn');
+function updateSearchHint() {
+  const q = (chatSearchInput.value || '').trim().toLowerCase();
+  if (searchClearBtn) searchClearBtn.classList.toggle('show', !!q);
+  if (!searchHintEl) return;
+  if (!q) { searchHintEl.textContent = ''; return; }
+  const n = chatsCache.filter(c => (c.title || '').toLowerCase().includes(q)).length;
+  searchHintEl.textContent = n ? n + (n === 1 ? ' chat matches' : ' chats match') : 'No chats match your search';
+}
+if (searchClearBtn) searchClearBtn.onclick = () => {
+  chatSearchInput.value = '';
+  renderHistory(); updateSearchHint(); chatSearchInput.focus();
+};
+if (chatSearchInput) {
+  chatSearchInput.addEventListener('input', () => { renderHistory(); updateSearchHint(); });
+  chatSearchInput.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') {
+      const q = chatSearchInput.value.trim().toLowerCase();
+      const first = chatsCache.find(c => !q || (c.title || '').toLowerCase().includes(q));
+      if (first) { closeDrawer(); navigateTo('/chat/' + first.id); }
+    } else if (ev.key === 'Escape') {
+      chatSearchInput.value = '';
+      renderHistory(); updateSearchHint(); chatSearchInput.blur();
+    }
+  });
+}
+
+/* ---------------- chat history (sidebar) ---------------- */
+function linkify(text) {
+  const esc = String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return esc.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+}
+function addMsg(text, who, meta, msgId, reported, stats) {
+  const w = $('welcome'); if (w) w.remove();
+  const d = document.createElement('div');
+  d.className = 'msg ' + who;
+  if (msgId != null) d.dataset.mid = msgId;
+  const span = document.createElement('span');
+  paintAiContent(span, text, who);
+  d.appendChild(span);
+  if (meta) { const m = document.createElement('div'); m.className = 'meta'; m.textContent = meta; d.appendChild(m); }
+  const acts = document.createElement('div'); acts.className = 'msg-actions';
+  const mk = (label, title, fn, cls) => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.innerHTML = label; b.title = title;
+    if (cls) b.className = cls;
+    b.onclick = ev => { ev.stopPropagation(); fn(b); };
+    acts.appendChild(b);
+    return b;
+  };
+  const liveText = () => { const s = d.querySelector('span'); return (s && s.dataset.raw) ? s.dataset.raw : (s ? s.innerText : String(text || '')); };
+  mk(ICONS.copy, 'Copy message', () => copyText(liveText()));
+  if (who === 'ai') mk(ICONS.volume, 'Read aloud', () => speakText(liveText()));
+  if (who === 'ai') mk(ICONS.moreH, 'More actions', b => openMsgMenu(d, b), 'more-btn');
+  if (who === 'user') mk(ICONS.pencil, 'Edit prompt', () => editMsg(d));
+  d.appendChild(acts);
+  if (who === 'ai' && reported) markReported(d);
+  if (who === 'ai' && stats) paintStats(d, stats);
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+  return d;
+}
+function toast(msg) {
+  const t = $('toast'); if (!t) return;
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1800);
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (_) {
+    const ta = document.createElement('textarea'); ta.value = text;
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (_) {}
+    ta.remove();
+  }
+  toast('Copied ✓');
+}
+let speaking = false;
+function speakText(text, onDone) {
+  if (!('speechSynthesis' in window)) { toast('Speech is not supported in this browser'); return; }
+  if (speaking) { speechSynthesis.cancel(); speaking = false; return; }
+  const clean = String(text || '').replace(/https?:\/\/\S+/g, '').trim();
+  if (!clean) return;
+  const u = new SpeechSynthesisUtterance(clean);
+  u.onend = () => { speaking = false; if (onDone) { try { onDone(); } catch (_) {} } };
+  u.onerror = () => { speaking = false; };
+  speaking = true;
+  speechSynthesis.speak(u);
+}
+function fmtStats(st, replyText) {
+  if (!st) return '';
+  const parts = [];
+  let tokens = st.tokens || 0;
+  let genMs = st.gen_ms || 0;
+  if (!(tokens > 1 && genMs > 0) && replyText) {
+    // instant replies: estimate tokens from the reply length (~4 chars each)
+    tokens = Math.max(1, Math.round(String(replyText).length / 4));
+    genMs = st.ttft_ms || st.ms || 0;
+  }
+  if (tokens > 1 && genMs > 0) {
+    const tps = tokens / (genMs / 1000);
+    parts.push((tps >= 1000 ? (tps / 1000).toFixed(1) + 'k' : String(Math.round(tps))) + ' tok/s');
+    const mpt = genMs / tokens;
+    parts.push((mpt < 100 ? mpt.toFixed(1) : String(Math.round(mpt))) + 'ms/tok');
+  }
+  if (st.ttft_ms != null) parts.push('TTFT ' + Math.round(st.ttft_ms) + 'ms');
+  return parts.join(' · ');
+}
+function paintStats(el, st) {
+  const span = el.querySelector('span');
+  const text = fmtStats(st, span ? span.innerText : '');
+  if (!text) return;
+  const acts = el.querySelector('.msg-actions'); if (!acts) return;
+  let sp = acts.querySelector('.msg-stats');
+  if (!sp) { sp = document.createElement('span'); sp.className = 'msg-stats'; }
+  sp.textContent = text;
+  const more = acts.querySelector('.more-btn');
+  if (more) acts.insertBefore(sp, more); else acts.appendChild(sp);
+}
+function markReported(el) {
+  el.classList.add('is-reported');
+  el.dataset.reported = '1';
+  const acts = el.querySelector('.msg-actions');
+  if (acts && !acts.querySelector('.rep-flag')) {
+    const f = document.createElement('span');
+    f.className = 'rep-flag'; f.innerHTML = ICONS.flag; f.title = 'Reported';
+    acts.appendChild(f);
+  }
+}
+let msgMenuEl = null, msgMenuFor = null, modelsCache = null;
+function closeMsgMenu() {
+  if (msgMenuEl) { msgMenuEl.remove(); msgMenuEl = null; msgMenuFor = null; }
+}
+document.addEventListener('click', ev => {
+  if (msgMenuEl && !msgMenuEl.contains(ev.target)) closeMsgMenu();
+});
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeMsgMenu(); });
+async function loadModelsOnce() {
+  if (!modelsCache) {
+    try { modelsCache = await (await fetch('/api/models')).json(); }
+    catch (_) { modelsCache = {models: []}; }
+  }
+  return modelsCache;
+}
+async function openMsgMenu(el, btn) {
+  if (msgMenuFor === el) { closeMsgMenu(); return; }
+  closeMsgMenu();
+  const mid = el.dataset.mid;
+  const menu = document.createElement('div'); menu.className = 'msg-menu';
+  const item = (label, fn, cls) => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.innerHTML = label; if (cls) b.className = cls;
+    b.onclick = ev => { ev.stopPropagation(); fn(); };
+    menu.appendChild(b);
+    return b;
+  };
+  item(ICONS.refresh + 'Regenerate <span class="chev">' + ICONS.chevR + '</span>', () => sub.classList.toggle('hidden'));
+  const sub = document.createElement('div'); sub.className = 'regen-sub hidden';
+  menu.appendChild(sub);
+  const addSub = (label, fn) => {
+    const b = document.createElement('button'); b.type = 'button'; b.innerHTML = label;
+    b.onclick = ev => { ev.stopPropagation(); fn(); };
+    sub.appendChild(b);
+  };
+  addSub('Loading models…', () => {});
+  loadModelsOnce().then(async data => {
+    sub.innerHTML = '';
+    let selected = null;
+    try { selected = (await (await fetch('/api/status')).json()).selected; } catch (_) {}
+    const installed = (data.models || []).filter(m => m.installed);
+    if (!installed.length) {
+      addSub('Instant replies (no model downloaded)', () => { closeMsgMenu(); redoMsg(el); });
+      return;
+    }
+    installed.forEach(m => {
+      const mark = (selected && m.file === selected) ? '✓ ' : '';
+      addSub(mark + m.name, async () => {
+        closeMsgMenu();
+        if (m.file !== selected) {
+          try {
+            await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({file: m.file})});
+          } catch (_) {}
+        }
+        redoMsg(el);
       });
-      const view = document.getElementById('tab-' + name);
-      if (view) view.classList.add('active');
-      const target = btn || document.querySelector(`.tool-nav-btn[data-tab="${name}"]`);
-      if (target && target.classList) target.classList.add('active');
-      const stripBtn = document.querySelector(`.tool-strip-btn[data-tab="${name}"], .side-tool[data-tab="${name}"], .tools-item[data-tab="${name}"]`);
-      if (stripBtn) {
-        stripBtn.classList.add('active');
-        stripBtn.setAttribute('aria-current', 'page');
-        if (stripBtn.classList.contains('tools-item')) toggleToolsDrawer(true);
-        try { stripBtn.scrollIntoView({ inline: 'nearest', block: 'nearest' }); } catch (e) {}
+    });
+  }).catch(() => {});
+  const reported = el.dataset.reported === '1';
+  item(ICONS.flag + (reported ? 'Reported ✓' : 'Report content'), async () => {
+    if (reported) { toast('Already reported'); return; }
+    closeMsgMenu();
+    if (currentChatId && mid != null) {
+      try {
+        await fetch('/api/chats/' + currentChatId + '/messages/' + mid + '/report',
+          {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+      } catch (_) {}
+    }
+    markReported(el);
+    toast('Reported — flagged on this device');
+  });
+  item(ICONS.branch + 'Branch chat', () => {
+    closeMsgMenu();
+    const s = el.querySelector('span');
+    branchFromMsg(el, s ? s.innerText : '', 'ai');
+  });
+  item(ICONS.trash + 'Delete', () => { closeMsgMenu(); deleteMsgEl(el); }, 'danger');
+  document.body.appendChild(menu);
+  msgMenuEl = menu; msgMenuFor = el;
+  const r = btn.getBoundingClientRect();
+  const mw = menu.offsetWidth || 230, mh = menu.offsetHeight || 200;
+  menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - mw - 8)) + 'px';
+  menu.style.top = (r.bottom + mh + 12 < window.innerHeight
+    ? r.bottom + 6
+    : Math.max(8, r.top - mh - 6)) + 'px';
+}
+async function redoMsg(el) {
+  if (sending) { toast('Please wait for the current reply'); return; }
+  const mid = el.dataset.mid;
+  if (!currentChatId || mid == null) { toast('Send a message first, then redo'); return; }
+  const prev = el.previousElementSibling;
+  const um = (prev && prev.classList.contains('user')) ? prev : null;
+  if (!um) { toast('No prompt found above this reply'); return; }
+  const sp = um.querySelector('span');
+  const prompt = sp ? sp.innerText : '';
+  const beforeEl = el.nextElementSibling;   // new reply lands in the same slot
+  el.remove();
+  await runSend(prompt, {regenMid: Number(mid), reuseUser: true, beforeEl});
+}
+function editMsg(el) {
+  if (sending) { toast('Please wait for the current reply'); return; }
+  const span = el.querySelector('span'); if (!span) return;
+  const ta = document.createElement('textarea');
+  ta.className = 'edit-box'; ta.rows = 3; ta.value = span.innerText;
+  span.replaceWith(ta);
+  const acts = el.querySelector('.msg-actions');
+  if (acts) acts.style.display = 'none';
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  let finished = false;
+  const cancel = () => {
+    if (finished) return; finished = true;
+    ta.replaceWith(span);
+    if (acts) acts.style.display = '';
+  };
+  const save = async () => {
+    if (finished) return;
+    const text = ta.value.trim();
+    if (!text) { cancel(); return; }
+    finished = true;
+    const mid = el.dataset.mid;
+    if (currentChatId && mid != null) {
+      try {
+        await fetch('/api/chats/' + currentChatId + '/messages/' + mid + '/edit', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({content: text})});
+      } catch (_) {}
+    }
+    let n = el;
+    while (n) {
+      const nx = n.nextElementSibling;
+      if (n.classList && n.classList.contains('msg')) n.remove();
+      n = nx;
+    }
+    await runSend(text);
+  };
+  ta.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); save(); }
+    else if (ev.key === 'Escape') cancel();
+  });
+  ta.addEventListener('blur', () => { if (!finished && ta.isConnected) cancel(); });
+}
+async function deleteMsgEl(el) {
+  const mid = el.dataset.mid;
+  if (currentChatId && mid != null) {
+    await fetch('/api/chats/' + currentChatId + '/messages/' + mid, {method: 'DELETE'});
+  }
+  el.remove();
+  const entry = chatsCache.find(c => c.id === currentChatId);
+  if (entry) { entry.count = Math.max(0, (entry.count || 1) - 1); renderHistory(); }
+  toast('Message deleted');
+}
+async function branchFromMsg(el, text, who) {
+  const mid = el.dataset.mid;
+  if (!currentChatId || mid == null) { toast('Send a message first, then branch from it'); return; }
+  let r = null;
+  try {
+    r = await (await fetch('/api/chats/' + currentChatId + '/branch', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message_id: Number(mid)})
+    })).json();
+  } catch (_) {}
+  if (!r || !r.id) { toast('Branch failed'); return; }
+  await loadHistoryList();
+  navigateTo('/chat/' + r.id);
+  if (who === 'user') {
+    input.value = text || '';
+    input.focus({preventScroll: true});
+    toast('Branched — your message is in the box, edit & send to retry');
+  } else {
+    toast('Branched chat opened');
+  }
+}
+/* After sending, the optimistic bubbles have no server ids yet — fetch the
+   chat once and match DOM bubbles to persisted messages by role+text order. */
+async function backfillMessageIds() {
+  if (!currentChatId) return;
+  let chat = null;
+  try { chat = await (await fetch('/api/chats/' + currentChatId)).json(); } catch (_) { return; }
+  const msgs = chat.messages || [];
+  const els = [...box.querySelectorAll('.msg')];
+  let mi = 0;
+  els.forEach(el => {
+    if (el.dataset.mid) return;
+    const want = el.classList.contains('user') ? 'user' : 'assistant';
+    const span = el.querySelector('span');
+    const txt = span ? span.innerText : '';
+    while (mi < msgs.length && !(msgs[mi].role === want && msgs[mi].content === txt)) mi++;
+    if (mi < msgs.length) { el.dataset.mid = msgs[mi].id; mi++; }
+  });
+}
+function metaFor(ev) {
+  if (!ev) return '';
+  return [ev.source || '', ev.ms != null ? Math.round(ev.ms) + 'ms' : ''].filter(Boolean).join(' · ');
+}
+async function ensureChat() {
+  if (currentChatId) return currentChatId;
+  const r = await (await fetch('/api/chats', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})).json();
+  currentChatId = r.id;
+  try { localStorage.setItem('argon_lite_chat', String(currentChatId)); } catch (_) {}
+  return currentChatId;
+}
+function sortChatsCache() {
+  chatsCache.sort((a, b) => ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0))
+    || ((b.updated_at || 0) - (a.updated_at || 0)));
+}
+async function deleteChatUI(ch) {
+  if (!(await uiConfirm('Delete this chat?', 'Delete chat', {danger: true}))) return;
+  await fetch('/api/chats/' + ch.id, {method: 'DELETE'});
+  chatsCache = chatsCache.filter(c => c.id !== ch.id);   // local update, no refetch
+  if (ch.id === currentChatId) {
+    try { localStorage.removeItem('argon_lite_chat'); } catch (_) {}
+    currentChatId = null; renderedChatId = null;
+    try { if ('speechSynthesis' in window) speechSynthesis.cancel(); speaking = false; } catch (_) {}
+    showWelcome();
+    navigateTo('/');
+  }
+  renderHistory(); refreshStatus();
+}
+function chatGroupLabel(ts) {
+  const day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate());
+  const diff = Math.round((day(new Date()) - day(new Date((ts || 0) * 1000))) / 86400000);
+  if (diff <= 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  if (diff <= 7) return 'Previous 7 days';
+  return 'Older';
+}
+function chatRowEl(ch) {
+  const row = document.createElement('div');
+  row.dataset.chatId = ch.id;
+  row.className = 'chat-row' + (ch.id === currentChatId ? ' active' : '') + (ch.read ? '' : ' unread');
+  const ico = document.createElement('span');
+  ico.className = 'chat-ico';
+  ico.innerHTML = ch.pinned ? ICONS.pin : ICONS.chat;
+  const open = document.createElement('button');
+  open.className = 'open'; open.type = 'button';
+  const b = document.createElement('b');
+  b.textContent = ch.title || 'New chat';
+  open.title = (ch.title || 'New chat') + ' · ' + fmtTime(ch.updated_at) + ' · ' + (ch.count || 0) + ' messages';
+  open.appendChild(b);
+  open.onclick = () => navigateTo('/chat/' + ch.id);
+  row.appendChild(ico);
+  row.appendChild(open);
+  if (!ch.read) {
+    const dot = document.createElement('span');
+    dot.className = 'unread-dot'; dot.title = 'Unread';
+    row.appendChild(dot);
+  }
+  const menuBtn = document.createElement('button');
+  menuBtn.className = 'menu-btn'; menuBtn.type = 'button'; menuBtn.innerHTML = ICONS.moreV;
+  menuBtn.title = 'Chat options'; menuBtn.setAttribute('aria-label', 'Chat options');
+  menuBtn.onclick = ev => { ev.stopPropagation(); openChatMenu(ch, menuBtn); };
+  row.appendChild(menuBtn);
+  return row;
+}
+function updateChatHeader() {
+  const t = $('chatTitle'); if (!t) return;
+  const entry = chatsCache.find(c => c.id === currentChatId);
+  t.textContent = (currentChatId && entry && entry.title) ? entry.title : 'Chat';
+  t.title = t.textContent;
+}
+function renderHistory() {
+  updateChatHeader();
+  const list = $('historyList');
+  const q = ($('chatSearch').value || '').trim().toLowerCase();
+  const chats = chatsCache.filter(c => !q || (c.title || '').toLowerCase().includes(q));
+  list.innerHTML = '';
+  if (!chats.length) {
+    const e = document.createElement('div'); e.className = 'side-empty';
+    e.textContent = q ? 'No chats match your search.' : 'No saved chats yet — send a message and it appears here.';
+    list.appendChild(e); return;
+  }
+  const groups = [];
+  const pinned = chats.filter(c => c.pinned);
+  if (pinned.length) groups.push(['Pinned', pinned]);
+  const byLabel = new Map();
+  chats.filter(c => !c.pinned).forEach(c => {
+    const label = chatGroupLabel(c.updated_at);
+    if (!byLabel.has(label)) byLabel.set(label, []);
+    byLabel.get(label).push(c);
+  });
+  ['Today', 'Yesterday', 'Previous 7 days', 'Older'].forEach(label => {
+    if (byLabel.has(label)) groups.push([label, byLabel.get(label)]);
+  });
+  groups.forEach(([label, items]) => {
+    const h = document.createElement('div');
+    h.className = 'side-label';
+    h.textContent = label;
+    list.appendChild(h);
+    items.forEach(ch => list.appendChild(chatRowEl(ch)));
+  });
+}
+async function loadHistoryList() {
+  try { chatsCache = (await (await fetch('/api/chats')).json()).chats || []; } catch (_) { chatsCache = chatsCache || []; }
+  renderHistory();
+}
+/* Bump a chat in the cached sidebar list after sending — no refetch,
+   so switching sections/messages never reloads the history. */
+function touchChatCache(userText) {
+  if (!currentChatId) return;
+  const entry = chatsCache.find(c => c.id === currentChatId);
+  if (!entry) { loadHistoryList(); return; }   // brand-new chat: fetch once so it appears
+  entry.updated_at = Date.now() / 1000;
+  entry.count = (entry.count || 0) + 2;
+  if (!entry.title || entry.title === 'New chat') {
+    entry.title = String(userText || '').replace(/\s+/g, ' ').trim().slice(0, 42) || 'New chat';
+  }
+  sortChatsCache();   // pinned chats stay on top, then most recent
+  renderHistory();
+}
+/* ---------------- sidebar chat ⋮ menu ---------------- */
+function closeChatMenu() {
+  const m = $('chatMenu'); if (m) m.classList.add('hidden');
+}
+function openChatMenu(ch, anchor) {
+  const m = $('chatMenu');
+  if (!m) return;
+  m.innerHTML = '';
+  const metaPost = async body => {
+    try {
+      const r = await (await fetch('/api/chats/' + ch.id + '/meta', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)})).json();
+      if (r.chat) { Object.assign(ch, r.chat); sortChatsCache(); renderHistory(); }
+      return r.chat;
+    } catch (_) { return null; }
+  };
+  const item = (label, fn, danger) => {
+    const b = document.createElement('button'); b.type = 'button'; b.innerHTML = label;
+    if (danger) b.className = 'danger';
+    b.onclick = async ev => { ev.stopPropagation(); closeChatMenu(); await fn(); };
+    m.appendChild(b);
+  };
+  item(ICONS.pin + (ch.pinned ? 'Unpin' : 'Pin'), async () => {
+    if (await metaPost({pinned: !ch.pinned})) toast(ch.pinned ? 'Unpinned' : 'Pinned');
+  });
+  item(ICONS.pencil + 'Rename', () => startRename(ch));
+  item(ICONS.copy + 'Copy chat', async () => {
+    let chat = null;
+    try { chat = await (await fetch('/api/chats/' + ch.id)).json(); } catch (_) {}
+    if (!chat) { toast('Could not load chat'); return; }
+    const lines = (chat.messages || []).map(x => (x.role === 'user' ? 'You: ' : 'Saathi Pal: ') + x.content);
+    await copyText(lines.join('\n\n'));
+  });
+  item((ch.read ? ICONS.mail + 'Mark as unread' : ICONS.eye + 'Mark as read'), async () => {
+    await metaPost({read: !ch.read});
+  });
+  item(ICONS.trash + 'Delete', () => deleteChatUI(ch), true);
+  m.classList.remove('hidden');
+  const rect = anchor.getBoundingClientRect();
+  const mw = m.offsetWidth, mh = m.offsetHeight;
+  let left = Math.max(8, rect.right - mw), top = rect.bottom + 6;
+  if (top + mh > innerHeight - 8) top = Math.max(8, rect.top - mh - 6);
+  m.style.left = left + 'px'; m.style.top = top + 'px';
+}
+document.addEventListener('click', ev => {
+  const m = $('chatMenu');
+  if (m && !m.classList.contains('hidden') && !m.contains(ev.target)) closeChatMenu();
+});
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeChatMenu(); });
+function startRename(ch) {
+  const row = [...$('historyList').children].find(el => el.dataset.chatId == ch.id);
+  if (!row) return;
+  const b = row.querySelector('.open b'); if (!b) return;
+  const inp = document.createElement('input');
+  inp.className = 'rename-input'; inp.type = 'text'; inp.value = ch.title || '';
+  inp.maxLength = 80;
+  b.replaceWith(inp); inp.focus(); inp.select();
+  let done = false;
+  const finish = async save => {
+    if (done) return; done = true;
+    const t = inp.value.trim();
+    if (save && t && t !== ch.title) {
+      try {
+        const r = await (await fetch('/api/chats/' + ch.id + '/meta', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({title: t})})).json();
+        if (r.chat) Object.assign(ch, r.chat);
+      } catch (_) {}
+    }
+    renderHistory();
+  };
+  inp.addEventListener('click', ev => ev.stopPropagation());
+  inp.addEventListener('keydown', ev => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+    if (ev.key === 'Escape') finish(false);
+  });
+  inp.addEventListener('blur', () => finish(true));
+}
+
+async function openChat(id) {
+  let chat = null;
+  try { const r = await fetch('/api/chats/' + id); if (!r.ok) throw new Error('gone'); chat = await r.json(); }
+  catch (_) { try { localStorage.removeItem('argon_lite_chat'); } catch (_) {} currentChatId = null; renderedChatId = null; return; }
+  currentChatId = id; renderedChatId = id;
+  try { localStorage.setItem('argon_lite_chat', String(id)); } catch (_) {}
+  try { if ('speechSynthesis' in window) speechSynthesis.cancel(); speaking = false; } catch (_) {}
+  box.innerHTML = '';
+  if (!chat.messages || !chat.messages.length) {
+    showWelcome('New chat — say hello.');
+  } else {
+    chat.messages.forEach(m => addMsg(m.content, m.role === 'user' ? 'user' : 'ai', m.source || '', m.id, m.reported || 0, m.stats || null));
+  }
+  const entry = chatsCache.find(c => c.id === id);
+  if (entry) {
+    entry.pinned = !!chat.pinned; entry.title = chat.title || entry.title;
+    if (!entry.read) {   // opening a chat marks it read
+      entry.read = true;
+      fetch('/api/chats/' + id + '/meta', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({read: true})}).catch(() => {});
+    }
+  }
+  renderHistory();
+}
+
+/* ---------------- models view ---------------- */
+/* ---------------- models view (PocketPal-style) ---------------- */
+let modelsDataCache = null;
+let modelsFilter = {hf: true, downloaded: true, group: false};
+let hiddenModels = new Set();
+let modelsSectionsOpen = {ready: true, avail: true};
+try {
+  const f = JSON.parse(localStorage.getItem('saathi_models_filter') || 'null');
+  if (f) modelsFilter = Object.assign({}, modelsFilter, f);
+  hiddenModels = new Set(JSON.parse(localStorage.getItem('saathi_hidden_models') || '[]'));
+} catch (_) {}
+function saveModelsFilter() {
+  try { localStorage.setItem('saathi_models_filter', JSON.stringify(modelsFilter)); } catch (_) {}
+  try { localStorage.setItem('saathi_hidden_models', JSON.stringify([...hiddenModels])); } catch (_) {}
+}
+function fmtSizeMb(x) {
+  const v = Number(x) || 0;
+  return (Math.round(v * 100) / 100).toString().replace(/\.?0+$/, '') + ' MB';
+}
+function modelFamily(m) {
+  const n = m.name || '';
+  if (/^LFM/i.test(n)) return 'LFM2.5';
+  const qm = n.match(/^Qwen[\d.]*/i);
+  if (qm) return qm[0];
+  if (/^gemma/i.test(n)) return 'gemma';
+  return (n.split(/\s+/)[0] || 'Other');
+}
+function isVisionModel(m) { return /VL|vision/i.test((m.name || '') + ' ' + (m.id || '') + ' ' + (m.file || '')); }
+async function startModelDownload(m, btn) {
+  if (autoNavOn()) navigateTo('/chat');
+  if (btn) { btn.disabled = true; btn.innerHTML = ICONS.download + ' Downloading…'; }
+  let r = null;
+  try { r = await (await fetch('/api/model/download', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: m.file, token: hfToken()})})).json(); } catch (_) {}
+  if (!r || r.error) {
+    const msg = r && r.error ? r.error : 'download failed';
+    if (btn) { btn.textContent = '⚠ ' + msg; btn.disabled = false; }
+    toast('⚠ ' + msg);
+    return;
+  }
+  toast('Downloading ' + m.name + '…');
+  const tick = setInterval(async () => {
+    let st = null;
+    try { st = await (await fetch('/api/download/status')).json(); } catch (_) {}
+    if (!st) return;
+    if (btn) btn.innerHTML = st.error ? 'Failed — tap to retry'
+      : (st.total ? ICONS.download + ' ' + Math.round(st.done * 100 / st.total) + '%' : ICONS.download + ' Downloading…');
+    if (!st.running) {
+      clearInterval(tick);
+      if (st.error) { if (btn) { btn.disabled = false; btn.onclick = () => startModelDownload(m, btn); } toast('Download failed'); }
+      loadModels(); refreshStatus();
+    }
+  }, 1200);
+}
+function modelCardEl(m, data) {
+  const card = document.createElement('div'); card.className = 'model-card';
+  const top = document.createElement('div'); top.className = 'mc-top';
+  const ico = document.createElement('span'); ico.className = 'mc-img'; ico.innerHTML = isVisionModel(m) ? ICONS.eye : ICONS.chat;
+  const name = document.createElement('span'); name.className = 'mc-name'; name.textContent = m.name;
+  const size = document.createElement('span'); size.className = 'mc-size';
+  size.textContent = fmtSizeMb(m.installed && m.installed_mb != null ? m.installed_mb : m.size_mb);
+  top.appendChild(ico); top.appendChild(name); top.appendChild(size);
+  if (data._loaded === m.file) { const dot = document.createElement('span'); dot.className = 'mc-loaded-dot'; dot.title = 'Loaded'; top.appendChild(dot); }
+  card.appendChild(top);
+  if (m.recommended || !m.fits) {
+    const note = document.createElement('div'); note.className = 'mc-note';
+    note.textContent = m.recommended ? '✓ recommended for this device'
+      : 'for higher-RAM devices (~' + (Math.round(m.min_ram_mb / 1024 * 10) / 10) + ' GB)';
+    card.appendChild(note);
+  }
+  const acts = document.createElement('div'); acts.className = 'mc-actions';
+  const primary = document.createElement('button'); primary.type = 'button'; primary.className = 'mc-primary';
+  if (data._loaded === m.file) {
+    primary.innerHTML = ICONS.arrowUp + ' Offload';
+    primary.onclick = async () => {
+      await fetch('/api/model/offload', {method: 'POST'});
+      refreshStatus(); loadModels(); toast('Model offloaded');
+    };
+  } else if (m.installed) {
+    primary.textContent = 'Use this model';
+    primary.onclick = async () => {
+      await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: m.file})});
+      refreshStatus(); loadModels(); toast('Model: ' + m.name);
+    };
+  } else if (m.url) {
+    primary.innerHTML = ICONS.download + ' Download';
+    primary.onclick = () => startModelDownload(m, primary);
+  } else {
+    primary.textContent = 'Unavailable'; primary.disabled = true;
+  }
+  acts.appendChild(primary);
+  const gear = document.createElement('button');
+  gear.type = 'button'; gear.className = 'mc-ico'; gear.innerHTML = ICONS.gear; gear.title = 'Generation settings';
+  gear.onclick = () => openGenSheet({mode: 'global'});
+  acts.appendChild(gear);
+  const second = document.createElement('button');
+  second.type = 'button'; second.className = 'mc-ico';
+  if (m.installed) {
+    second.innerHTML = ICONS.trash; second.classList.add('danger'); second.title = 'Delete model';
+    second.onclick = async () => {
+      if (!(await uiConfirm('Delete ' + m.name + ' from this device?', 'Delete model', {danger: true}))) return;
+      const r = await (await fetch('/api/model/delete', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: m.file})})).json();
+      if (r.deleted) { loadModels(); refreshStatus(); toast('Model deleted'); }
+      else toast('Delete failed: ' + (r.error || 'unknown error'));
+    };
+  } else {
+    second.innerHTML = ICONS.x; second.classList.add('danger'); second.title = 'Hide model';
+    second.onclick = () => { hiddenModels.add(m.file); saveModelsFilter(); renderModels(); toast('Model hidden — Reset Models List brings it back'); };
+  }
+  acts.appendChild(second);
+  const swap = document.createElement('button');
+  swap.type = 'button'; swap.className = 'mc-ico'; swap.innerHTML = ICONS.info; swap.title = 'Model details';
+  swap.onclick = () => openModelInfo(m, data);
+  acts.appendChild(swap);
+  card.appendChild(acts);
+  return card;
+}
+function miKv(label, value) {
+  const row = document.createElement('div'); row.className = 'kv';
+  const a = document.createElement('span'); a.textContent = label;
+  const b = document.createElement('b'); b.textContent = value == null || value === '' ? '–' : String(value);
+  row.appendChild(a); row.appendChild(b);
+  return row;
+}
+function openModelInfo(m, data) {
+  $('miTitle').textContent = m.name;
+  const body = $('miBody'); body.innerHTML = '';
+  const status = data._loaded === m.file ? 'Loaded (in use)'
+    : data._selected === m.file ? 'Selected'
+    : m.installed ? 'Downloaded' : 'Not downloaded';
+  body.appendChild(miKv('File', m.file));
+  body.appendChild(miKv('Size', fmtSizeMb(m.installed && m.installed_mb != null ? m.installed_mb : m.size_mb)));
+  body.appendChild(miKv('Minimum RAM', m.min_ram_mb ? '~' + (Math.round(m.min_ram_mb / 1024 * 10) / 10) + ' GB' : '–'));
+  body.appendChild(miKv('Type', isVisionModel(m) ? 'Vision-language' : 'Text'));
+  body.appendChild(miKv('Status', status));
+  body.appendChild(miKv('Fits this device', m.fits ? 'Yes' : 'No — needs more RAM'));
+  if (m.tag) body.appendChild(miKv('Tag', m.tag));
+  if (m.note) { const p = document.createElement('p'); p.className = 'muted'; p.textContent = m.note; body.appendChild(p); }
+  const act = $('miAction');
+  if (data._loaded === m.file) {
+    act.innerHTML = ICONS.arrowUp + ' Offload'; act.disabled = false;
+    act.onclick = async () => { $('modelInfoSheet').classList.add('hidden'); await fetch('/api/model/offload', {method: 'POST'}); refreshStatus(); loadModels(); };
+  } else if (m.installed) {
+    act.textContent = 'Use this model'; act.disabled = false;
+    act.onclick = async () => {
+      $('modelInfoSheet').classList.add('hidden');
+      await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: m.file})});
+      refreshStatus(); loadModels();
+    };
+  } else if (m.url) {
+    act.innerHTML = ICONS.download + ' Download'; act.disabled = false;
+    act.onclick = () => { $('modelInfoSheet').classList.add('hidden'); startModelDownload(m, null); };
+  } else {
+    act.textContent = 'Unavailable'; act.disabled = true; act.onclick = null;
+  }
+  $('modelInfoSheet').classList.remove('hidden');
+}
+$('miClose') && ($('miClose').onclick = () => $('modelInfoSheet').classList.add('hidden'));
+function secHeadEl(title, key) {
+  const h = document.createElement('button');
+  h.type = 'button'; h.className = 'models-sec-head';
+  const t = document.createElement('span'); t.textContent = title;
+  const c = document.createElement('span'); c.className = 'chev'; c.innerHTML = ICONS.chevD; c.style.transform = modelsSectionsOpen[key] ? 'rotate(180deg)' : '';
+  h.appendChild(t); h.appendChild(c);
+  h.onclick = () => { modelsSectionsOpen[key] = !modelsSectionsOpen[key]; renderModels(); };
+  return h;
+}
+function renderModels() {
+  const wrap = $('modelsSections'); const data = modelsDataCache;
+  if (!wrap || !data) return;
+  const recModel = (data.models || []).find(m => m.recommended);
+  $('modelsHint').textContent = (data.ram_mb_detected ? 'Your device RAM: ' + fmtMB(data.ram_mb_detected) + '. ' : '')
+    + (recModel ? 'Best match here: ' + recModel.name + '. ' : '')
+    + 'Download one below, or upload your own .gguf file.';
+  wrap.innerHTML = '';
+  const visible = (data.models || []).filter(m => !(m.url && !m.installed && hiddenModels.has(m.file)));
+  const ready = visible.filter(m => m.installed);
+  let avail = visible.filter(m => !m.installed);
+  if (!modelsFilter.hf) avail = avail.filter(m => !m.url);
+  if (modelsFilter.downloaded && ready.length) {
+    wrap.appendChild(secHeadEl('Ready to Use', 'ready'));
+    if (modelsSectionsOpen.ready) ready.forEach(m => wrap.appendChild(modelCardEl(m, data)));
+  }
+  if (avail.length) {
+    wrap.appendChild(secHeadEl('Available to Download', 'avail'));
+    if (modelsSectionsOpen.avail) {
+      if (!modelsFilter.group) {
+        const sub = document.createElement('p'); sub.className = 'muted'; sub.style.marginTop = '0';
+        sub.textContent = 'Use + button to find more models';
+        wrap.appendChild(sub);
+        avail.forEach(m => wrap.appendChild(modelCardEl(m, data)));
       } else {
-        document.querySelectorAll('.tools-item.active').forEach(el => el.classList.remove('active'));
+        const groups = new Map();
+        avail.forEach(m => {
+          const fam = modelFamily(m);
+          if (!groups.has(fam)) groups.set(fam, []);
+          groups.get(fam).push(m);
+        });
+        groups.forEach((items, fam) => {
+          const h = document.createElement('div');
+          h.style.cssText = 'color:#7dd3fc;font-size:1.05rem;margin:.9rem 0 .2rem';
+          h.textContent = fam;
+          wrap.appendChild(h);
+          items.forEach(m => wrap.appendChild(modelCardEl(m, data)));
+        });
       }
-      if (name === 'chat') {
-        updateScrollFab();
-        const input = document.getElementById('promptInput');
-        if (input && window.innerWidth > 820) focusNoJump(input);
+    }
+  }
+  if (!ready.length && !avail.length) {
+    const e = document.createElement('div'); e.className = 'side-empty';
+    e.textContent = 'Nothing to show — use Filters → Reset Models List.';
+    wrap.appendChild(e);
+  }
+}
+async function loadModels() {
+  const wrap = $('modelsSections'); if (!wrap) return;
+  let data = null, st = null;
+  try { data = await (await fetch('/api/models')).json(); } catch (_) {}
+  if (!data) { wrap.innerHTML = '<div class="side-empty">Could not load models.</div>'; return; }
+  try { st = await (await fetch('/api/status')).json(); } catch (_) {}
+  data._loaded = st ? st.model_loaded : null;
+  data._selected = st ? st.selected : null;
+  modelsDataCache = data;
+  renderModels();
+}
+function renderModelsFilterMenu() {
+  document.querySelectorAll('#modelsFilterMenu .mf-item[data-filter]').forEach(it => {
+    const on = !!modelsFilter[it.dataset.filter];
+    const chk = it.querySelector('.mf-check');
+    if (chk) chk.textContent = on ? '✓' : '';
+  });
+}
+$('modelsFilterBtn') && ($('modelsFilterBtn').onclick = ev => {
+  ev.stopPropagation();
+  renderModelsFilterMenu();
+  $('modelsFilterMenu').classList.toggle('hidden');
+});
+document.querySelectorAll('#modelsFilterMenu .mf-item[data-filter]').forEach(it => {
+  it.onclick = () => {
+    modelsFilter[it.dataset.filter] = !modelsFilter[it.dataset.filter];
+    saveModelsFilter(); renderModelsFilterMenu(); renderModels();
+  };
+});
+$('modelsResetBtn') && ($('modelsResetBtn').onclick = () => {
+  modelsFilter = {hf: true, downloaded: true, group: false};
+  hiddenModels.clear();
+  saveModelsFilter(); renderModelsFilterMenu(); renderModels();
+  toast('Models list reset');
+});
+$('modelFab') && ($('modelFab').onclick = ev => {
+  ev.stopPropagation();
+  $('modelFabMenu').classList.toggle('hidden');
+});
+document.querySelectorAll('#modelFabMenu button').forEach(b => {
+  b.onclick = async () => {
+    $('modelFabMenu').classList.add('hidden');
+    if (b.dataset.fab === 'upload') { $('uploadModelBtn').click(); }
+    else if (b.dataset.fab === 'hf') { window.open('https://huggingface.co/models?search=GGUF', '_blank'); }
+    else if (b.dataset.fab === 'recommended') {
+      const rec = modelsDataCache && (modelsDataCache.models || []).find(m => m.recommended);
+      if (!rec) { toast('No recommended model for this device'); return; }
+      if (rec.installed) {
+        await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: rec.file})});
+        refreshStatus(); loadModels(); toast('Model: ' + rec.name);
+      } else startModelDownload(rec, null);
+    }
+  };
+});
+document.addEventListener('click', ev => {
+  const fm = $('modelFabMenu');
+  if (fm && !fm.classList.contains('hidden') && !fm.contains(ev.target) && !($('modelFab') && $('modelFab').contains(ev.target))) fm.classList.add('hidden');
+  const mm = $('modelsFilterMenu');
+  if (mm && !mm.classList.contains('hidden') && !mm.contains(ev.target) && !($('modelsFilterBtn') && $('modelsFilterBtn').contains(ev.target))) mm.classList.add('hidden');
+});
+
+/* ---------------- personal intelligence ---------------- */
+function personalSet(id, value) { const el = $(id); if (el) el.value = value || ''; }
+function personalMemRow(mem) {
+  const row = document.createElement('div'); row.className = 'mem-row';
+  const t = document.createElement('div'); t.className = 't';
+  t.textContent = mem.text;
+  const small = document.createElement('small'); small.textContent = fmtTime(mem.created_at);
+  t.appendChild(small);
+  const del = document.createElement('button');
+  del.className = 'del-btn'; del.type = 'button'; del.innerHTML = ICONS.trash; del.title = 'Forget this';
+  del.onclick = async () => {
+    await fetch('/api/personal/memories/' + mem.id, {method: 'DELETE'});
+    loadPersonal(); refreshStatus();
+  };
+  row.appendChild(t); row.appendChild(del);
+  return row;
+}
+async function loadPersonal() {
+  let p = null;
+  try { p = await (await fetch('/api/personal')).json(); } catch (_) {}
+  if (!p) return;
+  personalSet('pName', p.name); personalSet('sPName', p.name);
+  personalSet('pAbout', p.about); personalSet('sPAbout', p.about);
+  ['pMemList', 'sPMemList'].forEach(listId => {
+    const list = $(listId); if (!list) return;
+    list.innerHTML = '';
+    if (!p.memories || !p.memories.length) {
+      const e = document.createElement('div'); e.className = 'side-empty';
+      e.textContent = 'Nothing remembered yet. Add a fact above, or say “remember that …” in chat.';
+      list.appendChild(e);
+      return;
+    }
+    p.memories.forEach(mem => list.appendChild(personalMemRow(mem)));
+  });
+}
+async function savePersonal(btn, nameId, aboutId) {
+  await fetch('/api/personal/profile', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: $(nameId).value.trim(), about: $(aboutId).value.trim()})});
+  if (btn) { btn.textContent = '✓ Saved'; setTimeout(() => btn.textContent = 'Save profile', 1400); }
+  refreshStatus();
+}
+async function addMemoryFromInput(inputId) {
+  const input = $(inputId); if (!input) return;
+  const text = input.value.trim(); if (!text) return;
+  await fetch('/api/personal/memories', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({text})});
+  input.value = '';
+  loadPersonal(); refreshStatus();
+}
+async function forgetPersonal() {
+  if (!(await uiConfirm('Forget your profile and ALL remembered facts?', 'Forget everything', {danger: true}))) return;
+  await fetch('/api/personal/clear', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  loadPersonal(); refreshStatus();
+}
+$('pSave') && ($('pSave').onclick = () => savePersonal($('pSave'), 'pName', 'pAbout'));
+$('sPSave') && ($('sPSave').onclick = () => savePersonal($('sPSave'), 'sPName', 'sPAbout'));
+$('pMemAdd') && ($('pMemAdd').onclick = () => addMemoryFromInput('pMemText'));
+$('sPMemAdd') && ($('sPMemAdd').onclick = () => addMemoryFromInput('sPMemText'));
+$('pMemText') && $('pMemText').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addMemoryFromInput('pMemText'); } });
+$('sPMemText') && $('sPMemText').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addMemoryFromInput('sPMemText'); } });
+$('pForgetAll') && ($('pForgetAll').onclick = forgetPersonal);
+$('sPForgetAll') && ($('sPForgetAll').onclick = forgetPersonal);
+
+/* ---------------- settings actions ---------------- */
+$('sClearChats').onclick = async () => {
+  if (!(await uiConfirm('Delete ALL chat history on this device?', 'Delete all chats', {danger: true}))) return;
+  await fetch('/api/chats', {method: 'DELETE'});
+  try { localStorage.removeItem('argon_lite_chat'); } catch (_) {}
+  currentChatId = null; renderedChatId = null; chatsCache = [];
+  showWelcome('New chat — say hello.');
+  renderHistory(); refreshStatus();
+};
+$('sForgetPersonal').onclick = async () => {
+  if (!(await uiConfirm('Forget your profile and ALL personal memories?', 'Forget everything', {danger: true}))) return;
+  await fetch('/api/personal/clear', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  loadPersonal(); refreshStatus();
+};
+
+/* ---------------- PocketPal-style settings ---------------- */
+const storeGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (_) { return d; } };
+const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+function autoNavOn() { const el = $('sAutoNav'); return !!(el && el.checked); }
+function handsFreeOn() { const el = $('sHandsFree'); return !!(el && el.checked); }
+function spokenLang() {
+  const sel = $('sSpokenLang');
+  const v = sel ? sel.value : 'auto';
+  if (v && v !== 'auto') return v;
+  const ui = $('sLang');
+  return (ui && ui.value === 'ne') ? 'ne-NP' : 'en-US';
+}
+function hfToken() {
+  const use = $('sUseHf'), tok = $('hfToken');
+  return (use && use.checked && tok) ? tok.value.trim() : '';
+}
+function applyServerSettings(s) {
+  const ctxEl = $('sCtx');
+  if (ctxEl && document.activeElement !== ctxEl) ctxEl.value = s.ctx;
+  if ($('sMlock')) $('sMlock').checked = !!s.mlock;
+  if ($('sMmap')) $('sMmap').checked = s.mmap !== false;
+  if ($('sRepack')) $('sRepack').checked = !!s.repack;
+  if ($('sServeApi')) $('sServeApi').checked = !!s.serve_api;
+  if ($('sAllowNet')) $('sAllowNet').checked = !!s.allow_network;
+  if ($('apiKey')) $('apiKey').placeholder = s.has_api_key ? 'Key set — type to replace' : 'No key set';
+  if ($('sApiKeyState')) $('sApiKeyState').textContent = s.has_api_key
+    ? 'API key is set — callers must send Authorization: Bearer <key>.'
+    : 'No key: any app that can reach the server can use it, except browser pages.';
+}
+async function saveServerSettings(patch) {
+  try {
+    const r = await (await fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(patch)})).json();
+    if (r.settings) applyServerSettings(r.settings);
+    return r;
+  } catch (_) { toast('Could not save settings'); return {}; }
+}
+async function loadServerSettings() {
+  try { const s = await (await fetch('/api/status')).json(); if (s.settings) applyServerSettings(s.settings); } catch (_) {}
+}
+(function initPocketSettings() {
+  loadServerSettings();
+  const ctxEl = $('sCtx');
+  if (ctxEl) ctxEl.addEventListener('change', () => {
+    const v = parseInt(ctxEl.value, 10);
+    if (!isNaN(v)) saveServerSettings({ctx: v}).then(r => { if (r.settings) toast('Context size saved — model reloads on next message'); });
+  });
+  const bindSw = (id, fn) => { const el = $(id); if (el) el.onchange = () => fn(el.checked); };
+  bindSw('sMlock', v => saveServerSettings({mlock: v}).then(() => toast('Memory settings saved — apply on next model load')));
+  bindSw('sMmap', v => saveServerSettings({mmap: v}).then(() => toast('Memory settings saved — apply on next model load')));
+  bindSw('sRepack', v => saveServerSettings({repack: v}).then(() => toast('Memory settings saved — apply on next model load')));
+  bindSw('sServeApi', v => saveServerSettings({serve_api: v}).then(() => toast(v ? 'Local API server ON — apps can call /v1/chat/completions' : 'Local API server OFF')));
+  bindSw('sAllowNet', v => saveServerSettings({allow_network: v}));
+  if ($('sReloadModel')) $('sReloadModel').onclick = async () => {
+    try { await fetch('/api/model/offload', {method: 'POST'}); } catch (_) {}
+    toast('Model unloaded — it reloads on your next message');
+  };
+  if ($('advToggle')) $('advToggle').onclick = () => {
+    const b = $('advBody');
+    const open = b.classList.toggle('hidden') === false;
+    $('advToggle').classList.toggle('open', open);
+    $('advToggle').setAttribute('aria-expanded', String(open));
+  };
+  const offloadBox = $('sOffload');
+  if (offloadBox) { offloadBox.checked = storeGet('saathi_offload', '0') === '1'; offloadBox.onchange = () => storeSet('saathi_offload', offloadBox.checked ? '1' : '0'); }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && offloadBox && offloadBox.checked) {
+      try { fetch('/api/model/offload', {method: 'POST', keepalive: true}); } catch (_) {}
+    }
+  });
+  const autonavBox = $('sAutoNav');
+  if (autonavBox) { autonavBox.checked = storeGet('saathi_autonav', '0') === '1'; autonavBox.onchange = () => storeSet('saathi_autonav', autonavBox.checked ? '1' : '0'); }
+  const voiceInBox = $('sVoiceIn');
+  const applyVoiceIn = () => { if (micBtn) micBtn.style.display = (voiceInBox && !voiceInBox.checked) ? 'none' : ''; };
+  if (voiceInBox) { voiceInBox.checked = storeGet('saathi_voicein', '1') === '1'; voiceInBox.onchange = () => { storeSet('saathi_voicein', voiceInBox.checked ? '1' : '0'); applyVoiceIn(); }; applyVoiceIn(); }
+  const spokenSel = $('sSpokenLang');
+  if (spokenSel) { spokenSel.value = storeGet('saathi_spoken', 'auto'); spokenSel.onchange = () => storeSet('saathi_spoken', spokenSel.value); }
+  const langSel = $('sLang');
+  if (langSel) { langSel.value = storeGet('saathi_lang', 'en'); langSel.onchange = () => storeSet('saathi_lang', langSel.value); }
+  const hfBox = $('sHandsFree');
+  if (hfBox) { hfBox.checked = storeGet('saathi_handsfree', '0') === '1'; hfBox.onchange = () => storeSet('saathi_handsfree', hfBox.checked ? '1' : '0'); }
+  const hfTok = $('hfToken'), hfUse = $('sUseHf');
+  if (hfTok) { hfTok.value = storeGet('saathi_hf_token', ''); hfTok.onchange = () => storeSet('saathi_hf_token', hfTok.value.trim()); }
+  if (hfUse) { hfUse.checked = storeGet('saathi_use_hf', '0') === '1'; hfUse.onchange = () => storeSet('saathi_use_hf', hfUse.checked ? '1' : '0'); }
+  if ($('sApiPort')) $('sApiPort').value = location.port || '8080';
+  if ($('apiKey')) $('apiKey').onchange = () => saveServerSettings({api_key: $('apiKey').value.trim()}).then(r => { if (r.settings) toast('API key saved'); });
+  if ($('sExportChats')) $('sExportChats').onclick = async () => {
+    try {
+      const list = await (await fetch('/api/chats')).json();
+      const chats = [];
+      for (const c of (list.chats || [])) {
+        try { chats.push(await (await fetch('/api/chats/' + c.id)).json()); } catch (_) {}
       }
-      if (name === 'sandbox') setTimeout(sandboxUpdateLineNums, 0);
-      if (window.innerWidth <= 820) closeSidebarOnMobile();
-      try { localStorage.setItem('argon_last_tab', name); } catch (e) {}
-      if (!silent) {
-        const base = TAB_URL[name] || '/chat';
-        pushRoute(opts && opts.hash ? base + '#' + opts.hash : base);
-        setDocTitle(NAV_TITLE[name] || '');
-      }
-    }
-
-    function historyAction(label, title, handler, kind) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'hist-act' + (kind ? ' ' + kind : '');
-      b.title = title;
-      b.setAttribute('aria-label', title);
-      b.textContent = label;
-      b.onclick = (e) => { e.stopPropagation(); handler(e); };
-      return b;
-    }
-
-    function buildHistoryItem(chat, archived) {
-      const item = document.createElement('div');
-      item.className = 'history-item' + (chat.id === currentChatId ? ' active' : '') + (archived ? ' archived' : '');
-      item.tabIndex = 0;
-      item.onclick = () => loadChat(chat.id);
-      item.onkeydown = (e) => { if (e.key === 'Enter') loadChat(chat.id); };
-
-      const title = document.createElement('span');
-      title.className = 'history-item-title';
-      title.textContent = (pendingChats.has(chat.id) ? '⏳ ' : '') + (chat.title || 'New chat');
-      title.title = chat.title || 'New chat';
-      item.appendChild(title);
-
-      const actions = document.createElement('span');
-      actions.className = 'history-actions';
-      if (archived) {
-        actions.appendChild(historyAction('↩', 'Restore chat', () => restoreChat(chat.id)));
-        actions.appendChild(historyAction('✕', 'Delete permanently', () => deleteChat(chat.id), 'danger'));
-      } else {
-        actions.appendChild(historyAction('🔗', 'Share / export', () => shareChat(chat.id)));
-        actions.appendChild(historyAction('📦', 'Archive chat', () => archiveChat(chat.id)));
-        actions.appendChild(historyAction('✕', 'Delete chat', () => deleteChat(chat.id), 'danger'));
-      }
-      item.appendChild(actions);
-      return item;
-    }
-
-    function renderHistory() {
-      const list = document.getElementById('historyList');
-      if (!list) return;
-      list.innerHTML = '';
-      const active = chats.filter(c => !c.archived);
-      const archived = chats.filter(c => c.archived);
-      if (!active.length) {
-        const empty = document.createElement('div');
-        empty.className = 'history-empty';
-        empty.textContent = chats.length ? 'Everything is archived — open Archived below.' : 'No chats yet — say hello to start.';
-        list.appendChild(empty);
-      }
-      active.slice().reverse().forEach(c => list.appendChild(buildHistoryItem(c, false)));
-
-      const block = document.getElementById('archiveBlock');
-      const countEl = document.getElementById('archiveCount');
-      const archList = document.getElementById('archiveList');
-      if (block) block.style.display = archived.length ? '' : 'none';
-      if (countEl) countEl.textContent = String(archived.length);
-      if (archList) {
-        archList.innerHTML = '';
-        archived.slice().reverse().forEach(c => archList.appendChild(buildHistoryItem(c, true)));
-      }
-      const q = document.getElementById('chatSearchInput');
-      if (q && q.value) filterHistory(q.value);
-      keepRailInPlace();
-    }
-
-    /* The rail itself is not a scroller on desktop (the chat list is), but short windows and
-       old browsers can still scroll it — after any re-render the top row must stay put. */
-    function keepRailInPlace() {
-      const sb = document.getElementById('sidebar');
-      if (!sb) return;
-      if (window.getComputedStyle(sb).overflowY !== 'visible' && sb.scrollTop) sb.scrollTop = 0;
-    }
-
-    function toggleArchiveList(force) {
-      const list = document.getElementById('archiveList');
-      const toggle = document.getElementById('archiveToggle');
-      const caret = document.getElementById('archiveCaret');
-      if (!list) return;
-      const open = typeof force === 'boolean' ? force : list.style.display === 'none';
-      list.style.display = open ? 'block' : 'none';
-      if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-      if (caret) caret.textContent = open ? '▴' : '▾';
-    }
-
-    function archiveChat(id) {
-      const chat = chats.find(c => c.id === id);
-      if (!chat) return;
-      chat.archived = true;
-      localStorage.setItem('argon_chats', JSON.stringify(chats));
-      if (currentChatId === id) newChat();
-      toggleArchiveList(true);
-      renderHistory();
-      toast('Chat archived', 'ok', 1800);
-    }
-
-    function restoreChat(id) {
-      const chat = chats.find(c => c.id === id);
-      if (!chat) return;
-      chat.archived = false;
-      localStorage.setItem('argon_chats', JSON.stringify(chats));
-      renderHistory();
-      toast('Chat restored to recent', 'ok', 1800);
-    }
-
-    let shareChatId = null;
-
-    function chatToMarkdown(chat) {
-      const when = new Date(Number(chat.id) || Date.now()).toLocaleString();
-      const lines = [`# ${chat.title || 'ARGON-OMEGA chat'}`, '', `_${when} · exported from ARGON-OMEGA (100% offline)_`, ''];
-      (chat.messages || []).forEach(m => {
-        lines.push(m.role === 'user' ? '**👤 You**' : '**✦ ARGON-OMEGA**');
-        lines.push('');
-        lines.push(m.text || '');
-        if (m.imageUrl) lines.push('', `![generated image](${m.imageUrl})`);
-        lines.push('');
-      });
-      return lines.join('\n').trim() + '\n';
-    }
-
-    function shareChat(id) {
-      const chat = chats.find(c => c.id === id) || chats.find(c => c.id === currentChatId);
-      if (!chat) { toast('Start a chat first, then share it', 'info'); return; }
-      shareChatId = chat.id;
-      const modal = document.getElementById('shareModal');
-      const ta = document.getElementById('shareText');
-      if (!modal || !ta) return;
-      ta.value = chatToMarkdown(chat);
-      const sub = document.getElementById('shareSub');
-      if (sub) {
-        sub.textContent = `“${chat.title || 'Untitled chat'}” · ${(chat.messages || []).length} message(s) · nothing is uploaded.`;
-      }
-      modal.classList.add('open');
-      modal.style.display = 'flex';
-    }
-
-    function closeShare() {
-      const modal = document.getElementById('shareModal');
-      if (modal) { modal.classList.remove('open'); modal.style.display = 'none'; }
-    }
-
-    function copyShare() {
-      const ta = document.getElementById('shareText');
-      if (ta) copyToClipboard(ta.value, 'Transcript copied');
-    }
-
-    function downloadShare() {
-      const chat = chats.find(c => c.id === shareChatId);
-      if (!chat) return;
-      const slug = (chat.title || 'argon-chat').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'argon-chat';
-      const blob = new Blob([chatToMarkdown(chat)], { type: 'text/markdown;charset=utf-8' });
+      const blob = new Blob([JSON.stringify({exported_at: new Date().toISOString(), chats}, null, 2)], {type: 'application/json'});
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = slug + '.md';
-      document.body.appendChild(a);
+      a.download = 'saathi-chats-export.json';
       a.click();
-      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-      toast('Markdown exported', 'ok');
-    }
-
-    function copyShareLink() {
-      if (!shareChatId) return;
-      const url = location.origin + location.pathname + '#chat-' + encodeURIComponent(shareChatId);
-      copyToClipboard(url, 'Local link copied — opens this chat offline');
-    }
-
-    function openChatFromHash() {
-      const m = String(location.hash || '').match(/^#chat-(.+)$/);
-      if (!m) return false;
-      let id = m[1];
-      try { id = decodeURIComponent(id); } catch (e) {}
-      const chat = chats.find(c => c.id === id);
-      if (!chat) { toast('That shared chat is not on this machine anymore', 'info'); return false; }
-      if (chat.archived) chat.archived = false;
-      loadChat(id, { silent: true });
-      return true;
-    }
-
-    function deleteChat(id, e) {
-      if (e && e.stopPropagation) e.stopPropagation();
-      const chat = chats.find(c => c.id === id);
-      if (!chat) return;
-      if (!chat.archived && chat.messages && chat.messages.length > 1 &&
-          !confirm(`Delete "${chat.title || 'this chat'}" permanently?`)) return;
-      chats = chats.filter(c => c.id !== id);
-      localStorage.setItem('argon_chats', JSON.stringify(chats));
-      if (shareChatId === id) { shareChatId = null; closeShare(); }
-      if (currentChatId === id) {
-        newChat();
-      } else {
-        renderHistory();
-      }
-    }
-
-    function clearAllChats() {
-      fetch('/api/chat/clear', { method: 'POST' }).catch(() => {});
-      if (chats.length === 0) return;
-      chats = [];
-      localStorage.removeItem('argon_chats');
-      newChat();
-    }
-
-    async function clearServerHistory() {
-      await fetch('/api/chat/clear', { method: 'POST' });
-      newChat();
-    }
-
-    function newChat(opts) {
-      const silent = !!(opts && opts.silent) || routeSilent;
-      /* Always end on the Chat screen. It used to bail out with only a URL push when the
-         Chat tab was already active, so pressing "New chat" (or the ✦ logo) while reading a
-         conversation left that conversation on screen — it looked like nothing happened. */
-      if (!silent) {
-        if (!document.getElementById('tab-chat')?.classList.contains('active')) {
-          switchTab('chat', null, { silent: true });      // leave the other screen silently…
-        }
-        pushRoute('/chat');                                // …then one history entry: /chat
-        setDocTitle(NAV_TITLE['chat'] || '');
-      }
-      currentChatId = null;
-      const box = document.getElementById('chatBox');
-      box.innerHTML = welcomeMarkup();
-      renderHistory();
-      const sc = document.getElementById('chatScroll');
-      if (sc) sc.scrollTop = 0;
-      focusNoJump(promptInput);
-      keepRailInPlace();
-    }
-
-    function loadChat(id, opts) {
-      const chat = chats.find(c => c.id === id);
-      if (!chat) return;
-      const silent = !!(opts && opts.silent) || routeSilent;
-      if (!silent) {
-        // Opening a chat (from the list, after a search, from Archived) must land on the Chat
-        // screen with a URL that matches it, so a reload brings the same conversation back.
-        const hash = 'chat-' + encodeURIComponent(id);
-        if (document.getElementById('tab-chat')?.classList.contains('active')) pushRoute('/chat#' + hash);
-        else switchTab('chat', null, { hash });
-      }
-      currentChatId = id;
-      const box = document.getElementById('chatBox');
-      box.innerHTML = '';
-      if (chat.messages.length === 0) {
-        newChat({ silent: true });
-        currentChatId = id;     // keep the tapped row selected so it is obvious what opened
-        renderHistory();
-        return;
-      }
-      chat.messages.forEach((m, idx) => {
-        if (m.role === 'user') appendUserMessage(m.text, idx);
-        else appendAiMessage(m.text, m.badge, idx, m.imageUrl || null);
-      });
-      if (pendingChats.has(id)) {
-        appendTypingIndicator();
-      }
-
-
-      renderHistory();
-      closeSidebarOnMobile();
-    }
-
-    function saveMessageToHistory(role, text, badge = '', imageUrl = null, targetChatId = null) {
-      let cid = targetChatId || currentChatId;
-      if (!cid) {
-        cid = Date.now().toString();
-        currentChatId = cid;
-        chats.push({
-          id: cid,
-          title: text.slice(0, 36) + (text.length > 36 ? '...' : ''),
-          messages: []
-        });
-      }
-      const chat = chats.find(c => c.id === cid);
-      if (!chat) return -1;
-      chat.messages.push({ role, text, badge, imageUrl });
-      if (chats.length > 25) chats = chats.slice(-25);
-      localStorage.setItem('argon_chats', JSON.stringify(chats));
-
-
-
-    renderHistory();
-      return chat.messages.length - 1;
-    }
-
-    function deletePrompt(idx) {
-      const chat = chats.find(c => c.id === currentChatId);
-      if (!chat || idx < 0 || idx >= chat.messages.length) return;
-      chat.messages.splice(idx, 1);
-      if (chat.messages.length === 0) {
-        chats = chats.filter(c => c.id !== currentChatId);
-        localStorage.setItem('argon_chats', JSON.stringify(chats));
-        newChat();
-      } else {
-        localStorage.setItem('argon_chats', JSON.stringify(chats));
-        loadChat(currentChatId);
-      }
-    }
-
-    function branchChat(idx) {
-      const chat = chats.find(c => c.id === currentChatId);
-      if (!chat || idx < 0 || idx >= chat.messages.length) return;
-      const newId = Date.now().toString();
-      const branchedMessages = chat.messages.slice(0, idx + 1).map(m => ({ ...m }));
-      const baseTitle = (chat.title || 'Chat').replace(/^⑂\s*/, '');
-      chats.push({
-        id: newId,
-        title: ('⑂ ' + baseTitle).slice(0, 38),
-        messages: branchedMessages
-      });
-      if (chats.length > 25) chats = chats.slice(-25);
-      localStorage.setItem('argon_chats', JSON.stringify(chats));
-      loadChat(newId);
-    }
-
-    function useSuggestion(text) {
-      promptInput.value = text;
-      sendMessage(new Event('submit'));
-    }
-
-    function renderRichMarkdown(raw) {
-      const fencedBlocks = [];
-      let text = String(raw || '').replace(/```(\w*)\n?([\s\S]*?)```/g, function(_, lang, code) {
-        const marker = `__ARGON_RICH_CODE_${fencedBlocks.length}__`;
-        fencedBlocks.push({ marker, code });
-        return marker;
-      });
-      text = text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-      text = text.replace(/\\\[([\s\S]*?)\\\]/g, '<div class="math-block">$1</div>');
-      text = text.replace(/\\\(([\s\S]*?)\\\)/g, '<span class="math-inline">$1</span>');
-      text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function(_, alt, url) {
-        return '<div style="margin:12px 0;background:rgba(15,23,42,0.75);border:1px solid rgba(56,189,248,0.3);border-radius:12px;padding:10px;display:inline-block;max-width:100%;">' +
-               '<img src="' + url + '" alt="' + alt + '" style="max-width:460px;width:100%;border-radius:8px;display:block;box-shadow:0 6px 20px rgba(0,0,0,0.45);" />' +
-               '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.85em;color:#94a3b8;">' +
-               '<span>🖼️ ' + (alt || 'Generated Image') + '</span>' +
-               '<a href="' + url + '" download style="color:#38bdf8;text-decoration:none;font-weight:700;padding:4px 10px;background:rgba(56,189,248,0.15);border-radius:6px;">⬇️ Download PNG</a>' +
-               '</div></div>';
-      });
-
-      const lines = text.split('\n');
-      const out = [];
-      let inUl = false;
-      let inOl = false;
-      let inTable = false;
-      let tableHeadDone = false;
-
-      function closeLists() {
-        if (inUl) { out.push('</ul>'); inUl = false; }
-        if (inOl) { out.push('</ol>'); inOl = false; }
-      }
-      function closeTable() {
-        if (inTable) { out.push('</tbody></table>'); inTable = false; tableHeadDone = false; }
-      }
-      function inlineFmt(s) {
-        return s
-          .replace(/`([^`]+)`/g, '<code>$1</code>')
-          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-          .replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
-      }
-
-      for (let i = 0; i < lines.length; i++) {
-        const ln = lines[i];
-        const trimmed = ln.trim();
-
-        // Markdown tables
-        if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-          closeLists();
-          const cells = trimmed.slice(1, -1).split('|').map(c => c.trim());
-          if (cells.every(c => /^:?-{2,}:?$/.test(c))) {
-            continue;
-          }
-          if (!inTable) {
-            out.push('<table><thead><tr>' + cells.map(c => `<th>${inlineFmt(c)}</th>`).join('') + '</tr></thead><tbody>');
-            inTable = true;
-            tableHeadDone = true;
-          } else {
-            out.push('<tr>' + cells.map(c => `<td>${inlineFmt(c)}</td>`).join('') + '</tr>');
-          }
-          continue;
-        } else {
-          closeTable();
-        }
-
-        // Headings
-        if (/^###\s+/.test(trimmed)) { closeLists(); out.push(`<h3>${inlineFmt(trimmed.slice(4))}</h3>`); continue; }
-        if (/^##\s+/.test(trimmed)) { closeLists(); out.push(`<h2>${inlineFmt(trimmed.slice(3))}</h2>`); continue; }
-        if (/^#\s+/.test(trimmed)) { closeLists(); out.push(`<h1>${inlineFmt(trimmed.slice(2))}</h1>`); continue; }
-
-        // Bullet & numbered lists
-        if (/^[-*]\s+/.test(trimmed)) {
-          if (inOl) { out.push('</ol>'); inOl = false; }
-          if (!inUl) { out.push('<ul>'); inUl = true; }
-          out.push(`<li>${inlineFmt(trimmed.replace(/^[-*]\s+/, ''))}</li>`);
-          continue;
-        }
-        if (/^\d+\.\s+/.test(trimmed)) {
-          if (inUl) { out.push('</ul>'); inUl = false; }
-          if (!inOl) { out.push('<ol>'); inOl = true; }
-          out.push(`<li>${inlineFmt(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
-          continue;
-        }
-
-        closeLists();
-        if (trimmed === '') {
-          out.push('<br>');
-        } else {
-          out.push(inlineFmt(ln) + '<br>');
-        }
-      }
-      closeLists();
-      closeTable();
-      let rendered = `<div class="md-content">${out.join('')}</div>`;
-      fencedBlocks.forEach(block => {
-        const code = block.code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        rendered = rendered.replace(block.marker, `<pre><code>${code}</code></pre>`);
-      });
-      return rendered;
-    }
-
-    async function runSandboxBlock(btn, lang) {
-      const wrap = btn.closest('.sandbox-code-wrap');
-      const code = wrap.querySelector('pre code').textContent;
-      const out = wrap.querySelector('.sandbox-block-out');
-      if (lang === 'html') {
-        out.innerHTML = '';
-        const iframe = document.createElement('iframe');
-        iframe.setAttribute('sandbox', 'allow-scripts');
-        iframe.style.cssText = 'width:100%;height:420px;border:1px solid #38bdf8;border-radius:8px;background:#090d16;margin-top:8px;';
-        iframe.srcdoc = code;
-        out.appendChild(iframe);
-        return;
-      }
-      out.innerHTML = '<div style="font-size:0.8rem;color:#38bdf8;margin-top:6px;">⏳ Running in Kernel Audit Sandbox...</div>';
-      try {
-        const res = await fetch('/api/sandbox_run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code })
-        });
-        const data = await res.json();
-        const txt = data.ok ? (data.stdout || '(No output)') : (data.stderr || data.stdout || 'Error');
-        out.innerHTML = `<pre style="margin-top:6px;border-color:${data.ok ? '#10b981' : '#ef4444'};">${txt.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`;
-      } catch (e) {
-        out.innerHTML = '<div style="color:#ef4444;font-size:0.8rem;">Sandbox error.</div>';
-      }
-    }
-
-    function highlightVSCode(code) {
-      const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const tokenRe = /(\/\*[\s\S]*?\*\/|\/\/.*$|#.*$|<!--[\s\S]*?-->)|(".*?"|'.*?'|`.*?`)|(&lt;\/?[a-zA-Z!][a-zA-Z0-9-]*|&gt;)|(\b(?:if|else|elif|return|while|for|import|from|try|except|catch|break|continue|with|as|in|not|and|or)\b)|(\b(?:function|const|let|var|def|class|async|await|new|true|false|True|False|None|null)\b)|(\b(?:document|window|Math|console|board|style|textContent)\b)|(\.[a-zA-Z_-][a-zA-Z0-9_-]*|#[a-zA-Z_-][a-zA-Z0-9_-]*)|(\b[a-zA-Z_][a-zA-Z0-9_]*(?=\s*\())|(\b[a-zA-Z-]+(?=\s*[:=]))|(\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|ms|s)?\b)/gm;
-      return String(code).split('\n').map((line, i) => {
-        const escaped = esc(line);
-        const h = escaped.replace(tokenRe, (m, com, str, tag, kw, decl, obj, sel, fn, attr, num) => {
-          if (com) return `<span class="tok-com">${com}</span>`;
-          if (str) return `<span class="tok-str">${str}</span>`;
-          if (tag) return `<span class="tok-tag">${tag}</span>`;
-          if (kw) return `<span class="tok-kw">${kw}</span>`;
-          if (decl) return `<span class="tok-decl">${decl}</span>`;
-          if (obj) return `<span class="tok-obj">${obj}</span>`;
-          if (sel) return `<span class="tok-sel">${sel}</span>`;
-          if (fn) return `<span class="tok-fn">${fn}</span>`;
-          if (attr) return `<span class="tok-attr">${attr}</span>`;
-          if (num) return `<span class="tok-num">${num}</span>`;
-          return m;
-        });
-        return `<div class="code-line"><span class="code-line-num">${i + 1}</span><span>${h || ' '}</span></div>`;
-      }).join('');
-    }
-
-    function formatText(text) {
-      const blocks = [];
-      const masked = (text || '').replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-        const idx = blocks.length;
-        blocks.push({ lang: (lang || '').toLowerCase(), code });
-        return `__ARGON_CODE_BLOCK_${idx}__`;
-      });
-      let html = renderRichMarkdown(masked);
-      blocks.forEach((b, idx) => {
-        const rawCode = b.code;
-        const lang = b.lang || (rawCode.includes('<!DOCTYPE') || rawCode.includes('<html') || rawCode.includes('<canvas') ? 'html' : 'python');
-        const icon = lang.includes('html') ? '🌐 HTML5/JS' : (lang === 'python' || lang === 'py' ? '🐍 PYTHON' : `💻 ${lang.toUpperCase()}`);
-        const card = document.createElement('div');
-        card.className = 'code-card';
-        card.dataset.lang = lang;
-        card.dataset.raw = rawCode;
-        card.innerHTML = `
-          <div class="code-card-header">
-            <span><strong>${icon}</strong> <span class="code-status" style="margin-left:8px;color:#38bdf8;">⚡ Auto-Running...</span></span>
-            <span style="display:flex;gap:6px;">
-              <button class="copy-btn" onclick="navigator.clipboard.writeText(this.closest('.code-card').dataset.raw); this.textContent='✓ Copied'; setTimeout(()=>this.textContent='📋 Copy',1200);">📋 Copy</button>
-              <button class="copy-btn" onclick="runSingleCodeCard(this.closest('.code-card'))">🔄 Re-Run</button>
-            </span>
-          </div>
-          <div class="code-card-body">${highlightVSCode(rawCode)}</div>
-          <div class="inline-run-box" style="display:none;"></div>`;
-        html = html.replace(`__ARGON_CODE_BLOCK_${idx}__`, card.outerHTML);
-      });
-      return html;
-    }
-
-    async function runSingleCodeCard(card) {
-      if (!card) return;
-      const lang = card.dataset.lang || 'python';
-      const raw = card.dataset.raw || '';
-      const statusEl = card.querySelector('.code-status');
-      const box = card.querySelector('.inline-run-box');
-      if (!raw.length || !box) return;
-      const ed = document.getElementById('sandboxEditor');
-      if (ed) ed.value = raw;
-      box.style.display = 'block';
-      if (lang.includes('html') || raw.includes('<!DOCTYPE') || raw.includes('<html') || raw.includes('<canvas')) {
-        box.innerHTML = '';
-        const ifr = document.createElement('iframe');
-        ifr.className = 'inline-run-frame';
-        ifr.sandbox = 'allow-scripts';
-        ifr.srcdoc = raw;
-        box.appendChild(ifr);
-        if (statusEl) statusEl.textContent = '✅ Executed';
-        return;
-      }
-      if (lang === 'javascript' || lang === 'js') {
-        box.innerHTML = '';
-        const ifr = document.createElement('iframe');
-        ifr.className = 'inline-run-frame';
-        ifr.sandbox = 'allow-scripts';
-        ifr.srcdoc = `<!doctype html><html><body><script>${raw.replace(/<\/script/gi, '<\\/script')}<\/script></body></html>`;
-        box.appendChild(ifr);
-        if (statusEl) statusEl.textContent = '✅ Executed';
-        return;
-      }
-      if (lang === 'python' || lang === 'py') {
-        if (statusEl) statusEl.textContent = '⚡ Auto-Running...';
-        try {
-          const res = await fetch('/api/sandbox/run', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: raw })
-          });
-          const data = await res.json();
-          const out = (data.stdout || '') + (data.stderr ? '\n[STDERR]\n' + data.stderr : '');
-          box.textContent = out || '(Finished with no output)';
-          if (statusEl) statusEl.textContent = data.returncode === 0 ? '✅ Executed' : '⚠️ Error';
-        } catch (e) {
-          box.textContent = 'Sandbox execution error.';
-          if (statusEl) statusEl.textContent = '⚠️ Error';
-        }
-      } else {
-        box.style.display = 'none';
-        if (statusEl) statusEl.textContent = '✅ Ready';
-      }
-    }
-
-    function autoRunChatCodeBlocks(container) {
-      if (!container) return;
-      container.querySelectorAll('.code-card').forEach(card => runSingleCodeCard(card));
-    }
-
-    function appendUserMessage(text, idx = null) {
-      const ws = document.getElementById('welcomeScreen');
-      if (ws) ws.remove();
-      const box = document.getElementById('chatBox');
-      const row = document.createElement('div');
-      row.className = 'msg-row user';
-
-      const wrap = document.createElement('div');
-      wrap.className = 'msg-user-wrap';
-
-      const bubble = document.createElement('div');
-      bubble.className = 'msg-bubble-user';
-      bubble.textContent = text;
-      wrap.appendChild(bubble);
-
-      if (idx !== null) {
-        const actions = document.createElement('div');
-        actions.className = 'msg-user-actions';
-
-        const branchBtn = document.createElement('button');
-        branchBtn.className = 'msg-action-btn';
-        branchBtn.textContent = '⑂ Branch';
-        branchBtn.title = 'Branch chat from this prompt';
-        branchBtn.onclick = () => branchChat(idx);
-
-        const delBtn = document.createElement('button');
-        delBtn.className = 'msg-action-btn del';
-        delBtn.textContent = '🗑 Delete';
-        delBtn.title = 'Delete this prompt';
-        delBtn.onclick = () => deletePrompt(idx);
-
-        actions.appendChild(branchBtn);
-        actions.appendChild(delBtn);
-        wrap.appendChild(actions);
-      }
-
-      row.appendChild(wrap);
-      box.appendChild(row);
-      scrollToBottom();
-    }
-
-    function appendAiMessage(text, badgeText = '', idx = null, imageUrl = null) {
-      const box = document.getElementById('chatBox');
-      const row = document.createElement('div');
-      row.className = 'msg-row ai';
-
-      const avatar = document.createElement('div');
-      avatar.className = 'ai-avatar';
-      avatar.textContent = '✦';
-
-      const body = document.createElement('div');
-      body.className = 'msg-ai-body';
-
-      const content = document.createElement('div');
-      content.className = 'msg-ai-content';
-      content.innerHTML = formatText(text);
-      body.appendChild(content);
-      autoRunChatCodeBlocks(content);
-
-      if (imageUrl) {
-        const card = document.createElement('div');
-        card.className = 'chat-image-card';
-        const img = document.createElement('img');
-        img.src = imageUrl;
-        img.alt = text;
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.onclick = () => openFullscreen(imageUrl);
-        card.appendChild(img);
-
-        const acts = document.createElement('div');
-        acts.className = 'chat-image-actions';
-
-        const dl = document.createElement('a');
-        dl.className = 'btn-subtle';
-        dl.href = imageUrl;
-        dl.download = imageUrl.split('/').pop();
-        dl.style.textDecoration = 'none';
-        dl.textContent = '⬇ Download';
-
-        const fs = document.createElement('button');
-        fs.className = 'btn-subtle';
-        fs.textContent = '🔍 Fullscreen';
-        fs.onclick = () => openFullscreen(imageUrl);
-
-        acts.appendChild(dl);
-        acts.appendChild(fs);
-        card.appendChild(acts);
-        body.appendChild(card);
-      }
-
-      const footer = document.createElement('div');
-      footer.className = 'msg-footer';
-      if (badgeText) {
-        const badge = document.createElement('span');
-        badge.textContent = badgeText;
-        footer.appendChild(badge);
-      }
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'copy-btn';
-      copyBtn.textContent = '📋 Copy';
-      copyBtn.title = 'Copy this reply';
-      copyBtn.onclick = () => {
-        copyToClipboard(text, 'Reply copied');
-        copyBtn.textContent = '✓ Copied';
-        setTimeout(() => copyBtn.textContent = '📋 Copy', 1400);
-      };
-      footer.appendChild(copyBtn);
-
-      const retryBtn = document.createElement('button');
-      retryBtn.className = 'msg-action-btn';
-      retryBtn.textContent = '↻ Regenerate';
-      retryBtn.title = 'Ask again for a fresh answer';
-      retryBtn.onclick = () => regenerateAnswer();
-      footer.appendChild(retryBtn);
-
-      if (idx !== null) {
-        const branchBtn = document.createElement('button');
-        branchBtn.className = 'msg-action-btn';
-        branchBtn.textContent = '⑂ Branch';
-        branchBtn.title = 'Branch chat from here';
-        branchBtn.onclick = () => branchChat(idx);
-
-        const delBtn = document.createElement('button');
-        delBtn.className = 'msg-action-btn del';
-        delBtn.textContent = '🗑 Delete';
-        delBtn.title = 'Delete this message';
-        delBtn.onclick = () => deletePrompt(idx);
-
-        footer.appendChild(branchBtn);
-        footer.appendChild(delBtn);
-      }
-
-      body.appendChild(footer);
-
-      row.appendChild(avatar);
-      row.appendChild(body);
-      box.appendChild(row);
-      scrollToBottom();
-    }
-
-    function appendTypingIndicator() {
-      const box = document.getElementById('chatBox');
-      const row = document.createElement('div');
-      row.className = 'msg-row ai';
-      row.id = 'typingRow';
-      row.innerHTML = `
-        <div class="ai-avatar">✦</div>
-        <div class="msg-ai-body">
-          <div class="typing-dots"><span></span><span></span><span></span></div>
-        </div>`;
-      box.appendChild(row);
-      scrollToBottom();
-    }
-
-    function scrollToBottom(force = true) {
-      const sc = document.getElementById('chatScroll');
-      if (!sc) return;
-      if (!force && !isNearBottom()) { updateScrollFab(); return; }
-      sc.scrollTop = sc.scrollHeight;
-      updateScrollFab();
-    }
-
-    async function fetchTelemetry() {
-      try {
-        const res = await fetch('/api/status');
-        const data = await res.json();
-        if (currentBootId && data.boot_id && data.boot_id !== currentBootId) {
-          location.reload();
-          return;
-        }
-        currentBootId = data.boot_id;
-        const s = data.storage;
-
-        const romSizeEl = document.getElementById('romSize');
-        if (romSizeEl) {
-          const fGb = s.folder_size_gb ?? s.db_size_gb;
-          const fMb = s.folder_size_mb ?? s.db_size_mb;
-          romSizeEl.textContent = fGb >= 1 ? `${fGb.toFixed(2)} GB` : `${fMb.toFixed(2)} MB`;
-        }
-        const romProgEl = document.getElementById('romProgress');
-        if (romProgEl) {
-          const fGb = s.folder_size_gb ?? s.db_size_gb;
-          romProgEl.style.width = `${Math.min(100, (fGb / s.max_rom_gb) * 100)}%`;
-        }
-        const totalRowsEl = document.getElementById('totalRows');
-        if (totalRowsEl) {
-          const memRows = Number(s.memory_rows || 0);
-          const brainRows = Number(s.total_rows || 0);
-          totalRowsEl.innerHTML = memRows
-            ? `<span id="memoryRows">${memRows.toLocaleString()}</span> mem · ${brainRows.toLocaleString()} idx`
-            : `${brainRows.toLocaleString()} rows indexed`;
-          totalRowsEl.title = `Memory rows: ${s.memory_rows} · Indexed brain rows: ${s.total_rows} · ROM limit ${s.max_rom_gb} GB`;
-        }
-
-        if (typeof data.offline_mode === 'boolean') {
-          window._offlineMode = data.offline_mode;
-          const oBtn = document.getElementById('offlineModeBtn');
-          if (oBtn) {
-            oBtn.innerHTML = data.offline_mode ? '✈️ <span class="t-label">Offline</span>' : '🌐 <span class="t-label">Online</span>';
-            oBtn.title = data.offline_mode
-              ? 'Offline mode is ON — no network calls are made'
-              : 'Offline mode is OFF — click to block all network access';
-            oBtn.classList.toggle('on', !!data.offline_mode);
-          }
-        }
-        if (data.flux_status) {
-          const fb = document.getElementById('fluxRomBanner');
-          if (fb) {
-            const f = data.flux_status;
-            fb.innerHTML = f.ready
-              ? `🟢 <b>FLUX.1-schnell Pure ROM READY</b> (<code>${f.diffusion_model}</code> + <code>${f.t5xxl}</code> + <code>${f.clip_l}</code> + <code>${f.vae}</code>)`
-              : `🟡 <b>FLUX.1-schnell Pure ROM:</b> Missing files in <code>models/flux/</code> (using <code>sd_turbo_q8_0.gguf</code>). <button class="btn" style="margin-left:8px;padding:4px 10px;font-size:11px;background:#6366f1;" onclick="downloadFluxRom()">⬇️ Download flux1-schnell-Q4_K_S.gguf to SSD ROM</button> <span id="fluxDlProg" style="margin-left:8px;font-size:11px;color:#93c5fd;"></span>`;
-          }
-        }
-        applyEngineStatus(data);
-
-        if (data.brains) {
-          const bSel = document.getElementById('brainSelect');
-          if (bSel) {
-            const prevVal = bSel.value;
-            bSel.innerHTML = '';
-            if (data.brains.available_models && data.brains.available_models.length) {
-              data.brains.available_models.forEach(m => {
-                const opt = document.createElement('option');
-                opt.value = m.id;
-                opt.textContent = m.name;
-                opt.disabled = Boolean(m.disabled);
-                bSel.appendChild(opt);
-              });
-            } else {
-              bSel.innerHTML = '<option value="auto">⚡ Auto (Takes Best Model Automatically)</option>';
-              (data.brains.cartridges || []).forEach(c => {
-                const opt = document.createElement('option');
-                opt.value = c.filename;
-                const label = c.display_name || c.filename;
-                opt.textContent = `${c.active ? '🟢 ' : ''}${label} (${c.size_mb} MB)`;
-                bSel.appendChild(opt);
-              });
-            }
-            bSel.value = data.brains.selected_mode || prevVal || 'auto';
-          }
-          if (typeof data.brains.quantum_mode === 'boolean') {
-            quantumModeEnabled = data.brains.quantum_mode;
-            const qBtn = document.getElementById('quantumToggleBtn');
-            if (qBtn) qBtn.textContent = quantumModeEnabled ? '⚛️ Quantum Mode: ON' : '⚛️ Quantum Mode: OFF';
-          }
-        }
-        if (data.matrix) {
-          const mEl = document.getElementById('matrixCounter');
-          if (mEl) {
-            const tok = Number(data.matrix.stored_tokens || 0).toLocaleString();
-            const cap = Number(data.matrix.max_capacity || 100000000).toLocaleString();
-            mEl.textContent = `🌌 Infini-Matrix: ${tok} / ${cap} Tokens on SSD (2MB RAM | 0.3ms Search)`;
-          }
-        }
-      } catch (e) {}
-    }
-
-    async function feedFilesToMatrix(event) {
-      const files = Array.from(event.target.files || []);
-      if (!files.length) return;
-      const btn = document.getElementById('feedMatrixBtn');
-      const prevText = btn.textContent;
-      btn.textContent = '⏳ Ingesting to SSD Matrix...';
-      try {
-        for (const file of files) {
-          const text = await file.text();
-          await fetch('/api/matrix/ingest', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, source_tag: file.name })
-          });
-        }
-      } finally {
-        btn.textContent = prevText;
-        event.target.value = '';
-      }
-    }
-
-    let quantumModeEnabled = true;
-    let swarmModeEnabled = true;
-
-    function toggleSwarmMode() {
-      swarmModeEnabled = !swarmModeEnabled;
-      const sBtn = document.getElementById('swarmToggleBtn');
-      if (sBtn) sBtn.textContent = swarmModeEnabled ? '⚡ Fast Sub-Agent Swarm: ON' : '⚡ Fast Sub-Agent Swarm: OFF';
-    }
-
-    async function toggleQuantumMode() {
-      quantumModeEnabled = !quantumModeEnabled;
-      const qBtn = document.getElementById('quantumToggleBtn');
-      if (qBtn) {
-        qBtn.classList.toggle('active', quantumModeEnabled);
-        qBtn.textContent = quantumModeEnabled ? '⚛️ Quantum ON' : '⚛️ Quantum';
-        qBtn.title = quantumModeEnabled ? 'Quantum reasoning enabled' : 'Quantum reasoning disabled';
-      }
-      try {
-        await fetch('/api/quantum/toggle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: quantumModeEnabled })
-        });
-        toast(quantumModeEnabled ? 'Quantum reasoning enabled' : 'Quantum reasoning disabled', 'info', 1600);
-      } catch (_) {
-        toast('Could not update quantum mode', 'err');
-      }
-    }
-
-    async function toggleOfflineMode() {
-      const nextState = !(window._offlineMode !== false);
-      await fetch('/api/offline_mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ offline: nextState })
-      });
-      fetchTelemetry();
-    }
-
-    async function selectBrain() {
-      const mode = document.getElementById('brainSelect').value;
-      await fetch('/api/models/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode })
-      });
-    }
-
-    async function toggleHarvester() {
-      await fetch(harvesterRunning ? '/api/harvester/pause' : '/api/harvester/start', { method: 'POST' });
-    }
-
-    async function stopServer() {
-      try {
-        await fetch('/api/shutdown', { method: 'POST' });
-      } catch (e) {}
-      document.body.innerHTML = '<div style="margin:auto;color:#e2e8f0;font-family:sans-serif;text-align:center;"><h1>ARGON-OMEGA Stopped</h1><p>You can close this tab now.</p></div>';
-    }
-
-    function toggleImageMode() {
-      imageMode = !imageMode;
-      const btn = document.getElementById('imageModeBtn');
-      btn.classList.toggle('active', imageMode);
-      promptInput.placeholder = imageMode
-        ? 'Describe an image to generate (Flux AI / Offline SVG)...'
-        : 'Message ARGON-OMEGA...';
-      focusNoJump(promptInput);
-    }
-
-    function hasCodingIntent(prompt) {
-      const lower = String(prompt || '').toLowerCase();
-      return /\b(code|program|python|html|css|js|javascript|game|tic-tac-toe|board|player|win|tie|function|loop|grid|button)\b/.test(lower)
-        || lower.includes('draw/tie')
-        || lower.includes('process 1');
-    }
-
-    function openFullscreen(url) {
-      const modal = document.getElementById('lightboxModal');
-      document.getElementById('lightboxImg').src = url;
-      modal.classList.add('open');
-    }
-
-    function closeFullscreen() {
-      document.getElementById('lightboxModal').classList.remove('open');
-    }
-
-    async function generateBrandNewImage() {
-      const prompt = document.getElementById('galleryPrompt').value.trim();
-      const style = document.getElementById('galleryStyle').value;
-      const out = document.getElementById('studioResult');
-      const btn = document.getElementById('genStudioBtn');
-      if (!prompt) return;
-      btn.disabled = true;
-      out.innerHTML = '<div style="padding:12px;background:rgba(15,23,42,0.75);border-radius:10px;color:#38bdf8;">🎨 Synthesizing brand-new neural image (Unique Seed)...</div>';
-      try {
-        const res = await fetch('/api/generate_image', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, style, width: 768, height: 768 })
-        });
-        const data = await res.json();
-        if (!data.ok) {
-          out.innerHTML = `<div style="color:#ef4444;">Error: ${data.error}</div>`;
-        } else {
-          out.innerHTML = `
-            <div style="background:rgba(15,23,42,0.85);border:1px solid rgba(56,189,248,0.35);border-radius:12px;padding:12px;max-width:520px;">
-              <img src="${data.url}" style="width:100%;border-radius:8px;display:block;" />
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.82rem;color:#94a3b8;">
-                <span>Seed #${data.seed} • ${data.elapsed_ms}ms • ${data.engine}</span>
-                <a href="${data.url}" download style="color:#38bdf8;text-decoration:none;font-weight:700;">⬇️ Download PNG</a>
-              </div>
-            </div>`;
-          loadGallery();
-        }
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    let upscale2kEnabled = true;
-
-    function toggleUpscale2k() {
-      upscale2kEnabled = !upscale2kEnabled;
-      const btn = document.getElementById('upscale2kBtn');
-      if (btn) btn.textContent = upscale2kEnabled ? '🔍 SSD Tiled 2K Ultra-HD Upscale: ON' : '🔍 SSD Tiled 2K Ultra-HD Upscale: OFF';
-    }
-
-    async function loadImageVault() {
-      const el = document.getElementById('imageVaultList');
-      if (!el) return;
-      try {
-        const res = await fetch('/api/images/vault');
-        const data = await res.json();
-        el.innerHTML = '';
-        (data.vault || []).forEach(m => {
-          const pill = document.createElement('div');
-          pill.style.cssText = 'display:flex;align-items:center;gap:6px;background:rgba(15,23,42,0.7);border:1px solid rgba(255,255,255,0.12);padding:5px 10px;border-radius:8px;';
-          pill.innerHTML = m.installed
-            ? `<span>🟢 <strong>${m.name}</strong> (${m.size_mb} MB)</span>`
-            : `<span>⚪ <strong>${m.name}</strong> (${m.role})</span><button class="btn-subtle" style="width:auto;padding:2px 8px;font-size:0.72rem;" onclick="downloadVaultModel('${m.id}', this)">⬇ Download</button>`;
-          el.appendChild(pill);
-        });
-      } catch (e) {}
-    }
-
-    async function downloadVaultModel(id, btn) {
-      if (btn) btn.textContent = '⏳ Downloading...';
-      await fetch('/api/images/vault/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id })
-      });
-      loadImageVault();
-    }
-
-    async function loadGallery() {
-      loadImageVault();
-      const grid = document.getElementById('galleryGrid');
-      if (!grid) return;
-      grid.innerHTML = '<div class="sub-metric">Loading SSD images...</div>';
-      const res = await fetch('/api/images');
-      const data = await res.json();
-      grid.innerHTML = '';
-      if (!data.images || data.images.length === 0) {
-        grid.innerHTML = '<div class="sub-metric">No images saved in ssd_images/ yet. Generate one above or in Chat!</div>';
-        return;
-      }
-      data.images.forEach(item => {
-        const card = document.createElement('div');
-        card.className = 'gallery-card';
-        card.innerHTML = `
-          <img src="${item.url}" alt="${item.prompt}" loading="lazy" decoding="async" onclick="openFullscreen('${item.url}')" />
-          <div class="gallery-prompt" title="${item.prompt}">${item.prompt}</div>
-          <div class="sub-metric">${item.mode}</div>
-          <div class="chat-image-actions">
-            <a class="btn-subtle" href="${item.url}" download="${item.filename}" style="text-decoration:none;">⬇ Download</a>
-            <button class="btn-subtle" onclick="openFullscreen('${item.url}')">🔍 Fullscreen</button>
-            <button class="btn-subtle" onclick="animateImageToVideo('${item.filename}', '${item.prompt.replace(/'/g, '')}')">🎬 Animate</button>
-          </div>`;
-        grid.appendChild(card);
-      });
-    }
-
-    async function generateInGallery(forceOffline) {
-      const input = document.getElementById('galleryPrompt');
-      const prompt = input.value.trim();
-      if (!prompt) return;
-      const grid = document.getElementById('galleryGrid');
-      grid.insertAdjacentHTML('afterbegin', '<div id="galLoading" class="sub-metric">Generating image...</div>');
-      await fetch('/api/image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, force_offline: forceOffline })
-      });
-      input.value = '';
-      loadGallery();
-    }
-
-    let activeStream = null;          // AbortController for the in-flight reply
-    let lastUserPrompt = '';
-    let isSending = false;
-
-    function setComposerBusy(busy) {
-      isSending = busy;
-      const btn = document.getElementById('sendBtn');
-      if (!btn) return;
-      btn.classList.toggle('stopping', busy);
-      btn.textContent = busy ? '■' : '↑';
-      btn.title = busy ? 'Stop generating (Esc)' : 'Send (Enter)';
-      btn.dataset.mode = busy ? 'stop' : 'send';
-    }
-
-    function stopStreaming() {
-      if (activeStream) {
-        try { activeStream.abort(); } catch (_) {}
-        activeStream = null;
-        toast('Generation stopped', 'info');
-      }
-      setComposerBusy(false);
-      const typing = document.getElementById('typingRow');
-      if (typing) typing.remove();
-    }
-
-    function composeStreamingRow() {
-      const box = document.getElementById('chatBox');
-      const row = document.createElement('div');
-      row.className = 'msg-row ai';
-      row.id = 'streamRow';
-      const avatar = document.createElement('div');
-      avatar.className = 'ai-avatar';
-      avatar.textContent = '✦';
-      const body = document.createElement('div');
-      body.className = 'msg-ai-body';
-      const textDiv = document.createElement('div');
-      textDiv.className = 'msg-ai-text';
-      textDiv.innerHTML = '<span class="typing-cursor">▌</span>';
-      const badgeDiv = document.createElement('div');
-      badgeDiv.className = 'msg-badge';
-      badgeDiv.textContent = '⚡ Streaming live…';
-      body.appendChild(textDiv);
-      body.appendChild(badgeDiv);
-      row.appendChild(avatar);
-      row.appendChild(body);
-      box.appendChild(row);
-      scrollToBottom();
-      return { row, textDiv, badgeDiv };
-    }
-
-    async function sendMessage(e) {
-      if (e && e.preventDefault) e.preventDefault();
-      if (isSending) { toast('Still generating — press Esc to stop.', 'info'); return; }
-      const text = promptInput.value.trim();
-      if (!text) { focusNoJump(promptInput); return; }
-
-      lastUserPrompt = text;
-      promptInput.value = '';
-      updateComposerMeta();
-      promptInput.style.height = 'auto';
-
-      const ws = document.getElementById('welcomeScreen');
-      if (ws) ws.remove();
-
-      const userIdx = saveMessageToHistory('user', text);
-      const originChatId = currentChatId;
-      pendingChats.add(originChatId);
-      renderHistory();
-      appendUserMessage(text, userIdx);
-      appendTypingIndicator();
-      setComposerBusy(true);
-
-      const lang = 'auto';  /* language UI removed — the engine auto-detects */
-
-      try {
-        /* ---------------- image generation mode ---------------- */
-        if (imageMode && !hasCodingIntent(text)) {
-          const res = await fetch('/api/image', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt: text, language: lang, quantum_mode: quantumModeEnabled })
-          });
-          const data = await readJsonSafe(res);
-          const replyText = data.reply ?? data.answer ?? (data.error ? `⚠️ ${data.error}` : 'No response received.');
-          const badge = data.badge || `⚡ ${data.latency_ms ?? 0}ms • ${data.source || 'local'} • 100% Offline`;
-          const imgUrl = data.image_url || null;
-          const aiIdx = saveMessageToHistory('ai', replyText, badge, imgUrl, originChatId);
-          if (currentChatId === originChatId) {
-            const typing = document.getElementById('typingRow');
-            if (typing) typing.remove();
-            appendAiMessage(replyText, badge, aiIdx, imgUrl);
-          }
-          if (imgUrl) loadGallery();
-          return;
-        }
-
-        /* ---------------- normal streaming chat ---------------- */
-        const typing = document.getElementById('typingRow');
-        if (typing) typing.remove();
-
-        const { row: streamRow, textDiv, badgeDiv } = composeStreamingRow();
-        const controller = new AbortController();
-        activeStream = controller;
-
-        const selectedModel = document.getElementById('brainSelect') ? document.getElementById('brainSelect').value : 'auto';
-        const thinkingLevel = document.getElementById('thinkingLevelSelect') ? document.getElementById('thinkingLevelSelect').value : 'mid';
-        const res = await fetch('/api/chat/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            prompt: text,
-            language: lang,
-            model: selectedModel,
-            thinking_level: thinkingLevel,
-            quantum_mode: quantumModeEnabled,
-            swarm_enabled: swarmModeEnabled
-          })
-        });
-
-        if (!res.ok || !res.body) {
-          const detail = await readJsonSafe(res);
-          const why = detail.error || `HTTP ${res.status}`;
-          streamRow.remove();
-          toast(`Server rejected the request (${why})`, 'err');
-          const msg = `⚠️ The local server refused this request: **${why}**. ` +
-            (res.status === 403 ? 'The host/origin guard blocked it — reload the page or see the console for the allowed hosts.' : 'Check the server log for details.');
-          const idx = saveMessageToHistory('ai', msg, 'Error', null, originChatId);
-          if (currentChatId === originChatId) appendAiMessage(msg, 'Error', idx);
-          return;
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let fullText = '';
-        let finalBadge = '';
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop();
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            let ev;
-            try { ev = JSON.parse(line.slice(6)); } catch (_) { continue; }
-            if (ev.type === 'token') {
-              fullText += ev.token || '';
-              textDiv.innerHTML = formatText(fullText) + '<span class="typing-cursor">▌</span>';
-              if (isNearBottom()) scrollToBottom();
-            } else if (ev.type === 'done') {
-              fullText = ev.reply || fullText;
-              finalBadge = ev.badge || '';
-            } else if (ev.type === 'error') {
-              finalBadge = 'Error';
-              fullText += `\n\n⚠️ ${ev.error || 'Generation failed.'}`;
-            }
-          }
-        }
-
-        streamRow.remove();
-        const reply = fullText.trim() || 'No response received.';
-        const aiIdx = saveMessageToHistory('ai', reply, finalBadge, null, originChatId);
-        if (currentChatId === originChatId) appendAiMessage(reply, finalBadge, aiIdx);
-      } catch (err) {
-        const typing = document.getElementById('typingRow');
-        if (typing) typing.remove();
-        const streamRow = document.getElementById('streamRow');
-
-        if (err && err.name === 'AbortError') {
-          if (streamRow) streamRow.remove();
-          saveMessageToHistory('ai', '⏹ Generation stopped by you.', 'Stopped', null, originChatId);
-          const chat = chats.find(c => c.id === originChatId);
-          if (chat && currentChatId === originChatId) {
-            const box = document.getElementById('chatBox');
-            const note = document.createElement('div');
-            note.className = 'msg-row ai';
-            note.innerHTML = '<div class="ai-avatar">✦</div><div class="msg-ai-body"><div class="msg-ai-content" style="color:#93a4b8;">⏹ Generation stopped.</div></div>';
-            box.appendChild(note);
-            scrollToBottom();
-          }
-        } else {
-          if (streamRow) streamRow.remove();
-          const msg = `⚠️ Could not reach the local ARGON-OMEGA server. ${err && err.message ? '(' + err.message + ')' : ''}`;
-          toast('Connection to the local server failed', 'err');
-          const idx = saveMessageToHistory('ai', msg, 'Error', null, originChatId);
-          if (currentChatId === originChatId) appendAiMessage(msg, 'Error', idx);
-        }
-      } finally {
-        activeStream = null;
-        pendingChats.delete(originChatId);
-        renderHistory();
-        setComposerBusy(false);
-        if (window.innerWidth <= 768) closeSidebarOnMobile();
-      }
-    }
-
-    async function readJsonSafe(res) {
-      try {
-        const textBody = await res.text();
-        return textBody ? JSON.parse(textBody) : {};
-      } catch (_) {
-        return {};
-      }
-    }
-
-    async function regenerateAnswer() {
-      if (isSending) return;
-      let prompt = lastUserPrompt;
-      if (!prompt) {
-        const chat = chats.find(c => c.id === currentChatId);
-        const lastUser = chat && [...chat.messages].reverse().find(m => m.role === 'user');
-        prompt = lastUser ? lastUser.text : '';
-      }
-      if (!prompt) { toast('Nothing to regenerate yet', 'info'); return; }
-      promptInput.value = prompt;
-      updateComposerMeta();
-      await sendMessage();
-    }
-
-
-    function loadSandboxTemplate(kind) {
-      const ed = document.getElementById('sandboxEditor');
-      if (!ed) return;
-      if (kind === 'snake') {
-        ed.value = `<!DOCTYPE html>
-<html>
-<body style="margin:0;background:#0f172a;color:#38bdf8;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;">
-  <div style="margin-bottom:6px;font-weight:bold;">🐍 Snake Game (Use Arrow Keys) — Score: <span id="sc">0</span></div>
-  <canvas id="c" width="280" height="280" style="border:2px solid #38bdf8;background:#020617;"></canvas>
-  <script>
-    const ctx = document.getElementById('c').getContext('2d');
-    let snake = [{x:140,y:140}], dx=14, dy=0, food={x:70,y:70}, score=0;
-    document.addEventListener('keydown', e => {
-      if(e.key==='ArrowUp'&&dy===0){dx=0;dy=-14;}
-      if(e.key==='ArrowDown'&&dy===0){dx=0;dy=14;}
-      if(e.key==='ArrowLeft'&&dx===0){dx=-14;dy=0;}
-      if(e.key==='ArrowRight'&&dx===0){dx=14;dy=0;}
-    });
-    setInterval(() => {
-      const head = {x:(snake[0].x+dx+280)%280, y:(snake[0].y+dy+280)%280};
-      snake.unshift(head);
-      if(head.x===food.x && head.y===food.y){
-        score++; document.getElementById('sc').textContent=score;
-        food={x:Math.floor(Math.random()*20)*14, y:Math.floor(Math.random()*20)*14};
-      } else snake.pop();
-      ctx.fillStyle='#020617'; ctx.fillRect(0,0,280,280);
-      ctx.fillStyle='#f43f5e'; ctx.fillRect(food.x,food.y,13,13);
-      ctx.fillStyle='#22d3ee'; snake.forEach(s=>ctx.fillRect(s.x,s.y,13,13));
-    }, 110);
-  <\/script>
-</body>
-</html>`;
-      } else if (kind === 'python') {
-        ed.value = `def quicksort(arr):
-    if len(arr) <= 1:
-        return arr
-    pivot = arr[len(arr) // 2]
-    left = [x for x in arr if x < pivot]
-    mid = [x for x in arr if x == pivot]
-    right = [x for x in arr if x > pivot]
-    return quicksort(left) + mid + quicksort(right)
-
-data = [42, 7, 19, 3, 99, 15, 1, 64]
-print("Sorted:", quicksort(data))
-primes = [n for n in range(2, 50) if all(n % d != 0 for d in range(2, int(n**0.5) + 1))]
-print("Primes < 50:", primes)`;
-      } else if (kind === 'terminal') {
-        sandboxSetMode('terminal');
-        ed.value = '!whoami';
-      } else {
-        sandboxSetMode('code');
-      }
-      if (kind === 'snake') {
-        sandboxSetMode('code');
-        const file = document.getElementById('sandboxFileName');
-        if (file) file.textContent = 'snake.html';
-        sandboxSetOutput('preview');
-      }
-      sandboxUpdateLineNums();
-      sandboxStatus('idle', 'idle');
-    }
-
-    const terminalHistory = [];
-    let terminalHistIdx = -1;
-
-    function handleTerminalKey(e) {
-      const inp = document.getElementById('terminalCmdInput');
-      if (!inp) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        const cmd = inp.value.trim();
-        if (!cmd) return;
-        terminalHistory.push(cmd);
-        terminalHistIdx = terminalHistory.length;
-        inp.value = '';
-        runTerminalCommand(cmd);
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        if (terminalHistIdx > 0) {
-          terminalHistIdx--;
-          inp.value = terminalHistory[terminalHistIdx];
-        }
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        if (terminalHistIdx < terminalHistory.length - 1) {
-          terminalHistIdx++;
-          inp.value = terminalHistory[terminalHistIdx];
-        } else {
-          terminalHistIdx = terminalHistory.length;
-          inp.value = '';
-        }
-      }
-    }
-
-    async function runTerminalCommand(cmd) {
-      const out = document.getElementById('sandboxConsole');
-      const promptEl = document.getElementById('terminalPromptLabel');
-      const low = cmd.toLowerCase();
-      if (low === 'cls' || low === 'clear') {
-        out.textContent = '';
-        return;
-      }
-      const curPrompt = promptEl ? promptEl.textContent : 'PS>';
-      out.textContent += `\n${curPrompt} ${cmd}\n`;
-      out.scrollTop = out.scrollHeight;
-      const res = await fetch('/api/sandbox/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: cmd, mode: 'terminal' })
-      });
-      const data = await res.json();
-      if (data.cwd && promptEl) {
-        promptEl.textContent = `PS ${data.cwd}>`;
-      }
-      if (data.clear) {
-        out.textContent = '';
-        return;
-      }
-      const textOut = (data.stdout || '') + (data.stderr ? '\n[STDERR]\n' + data.stderr : '');
-      if (textOut.trim()) {
-        out.textContent += textOut + '\n';
-      }
-      out.scrollTop = out.scrollHeight;
-    }
-
-    async function sandboxExec(code, mode) {
-      const res = await fetch('/api/sandbox/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, mode })
-      });
-      return await readJsonSafe(res);
-    }
-
-    async function runSandbox() {
-      const ed = document.getElementById('sandboxEditor');
-      const out = document.getElementById('sandboxConsole');
-      const frame = document.getElementById('sandboxFrame');
-      if (!ed || !out) return;
-      const code = ed.value.trim();
-      if (!code) { toast('Editor is empty — load a template or write some code', 'info'); return; }
-      const btn = document.getElementById('sandboxRunBtn');
-      if (btn) btn.disabled = true;
-      const looksHtml = /^\s*<!doctype/i.test(code) || /^\s*<html/i.test(code) || (code.includes('<script') && code.includes('<\/script>'));
-      const t0 = performance.now();
-      try {
-        if (looksHtml && sandboxMode !== 'terminal') {
-          if (frame) frame.srcdoc = code;
-          sandboxSetOutput('preview');
-          out.textContent = '▶ HTML rendered in the Preview tab. Edit the code and Run again to refresh.';
-          sandboxStatus('rendered · preview', 'ok');
-          return;
-        }
-        sandboxSetOutput('console');
-        sandboxStatus('running…', 'running');
-        out.textContent = '▶ Running…';
-        if (sandboxMode === 'terminal') {
-          const lines = code.split('\n').map(l => l.trim()).filter(Boolean);
-          const chunks = [];
-          let bad = false;
-          for (const line of lines) {
-            const data = await sandboxExec(line.startsWith('!') ? line : '!' + line, 'terminal');
-            if (data.cwd && document.getElementById('terminalPromptLabel')) {
-              document.getElementById('terminalPromptLabel').textContent = `PS ${data.cwd}>`;
-            }
-            const chunk = [data.stdout, data.stderr].filter(Boolean).join('\n');
-            if (chunk) chunks.push(`$ ${line.replace(/^!/, '')}\n${chunk}`);
-            if (data.returncode && data.returncode !== 0) bad = true;
-          }
-          const ms = Math.round(performance.now() - t0);
-          out.textContent = chunks.join('\n\n') || '(no output)';
-          sandboxStatus(`${bad ? 'exit≠0' : 'exit 0'} · ${ms}ms`, bad ? 'err' : 'ok');
-          return;
-        }
-        const data = await sandboxExec(code, 'auto');
-        const ms = Math.round(performance.now() - t0);
-        const body = [data.stdout, data.stderr ? '[stderr]\n' + data.stderr : ''].filter(Boolean).join('\n');
-        out.textContent = body || '(no output)';
-        const bad = Boolean(data.stderr) || (typeof data.returncode === 'number' && data.returncode !== 0) || data.ok === false;
-        sandboxStatus(`${bad ? 'error' : 'exit 0'} · ${ms}ms`, bad ? 'err' : 'ok');
-      } catch (err) {
-        out.textContent = 'Request failed: ' + err.message;
-        sandboxStatus('failed', 'err');
-        toast('Sandbox request failed', 'err');
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    async function loadBenchmarkModels() {
-      const grid = document.getElementById('benchmarkGrid');
-      if (!grid) return;
-      try {
-        const res = await fetch('/api/benchmark/run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'list' })
-        });
-        const data = await res.json();
-        if (data.models && data.models.length) {
-          grid.innerHTML = data.models.map(m => `
-            <div class="lab-panel" style="padding:14px;">
-              <div style="font-weight:700;color:#38bdf8;">${m.tier} — ${m.filename}</div>
-              <div class="sub-metric">Size: ${m.size}</div>
-            </div>`).join('');
-        }
-      } catch (e) {}
-    }
-
-    async function runBenchmark(mode) {
-      const grid = document.getElementById('benchmarkGrid');
-      if (!grid) return;
-      grid.innerHTML = '<div class="sub-metric">⏳ Running live Speed &amp; Accuracy benchmark...</div>';
-      const sel = document.getElementById('brainSelect') ? document.getElementById('brainSelect').value : 'all';
-      const target = mode === 'selected' && sel !== 'auto' ? sel : 'all';
-      const res = await fetch('/api/benchmark/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target })
-      });
-      const data = await res.json();
-      grid.innerHTML = (data.results || []).map(r => `
-        <div class="lab-panel" style="padding:14px;">
-          <div style="font-weight:800;color:#38bdf8;margin-bottom:6px;">${r.tier} — ${r.filename}</div>
-          <div class="sub-metric">Size: ${r.size}</div>
-          <div style="margin:6px 0;font-size:0.85rem;">⚡ TTFT: <strong>${r.ttft_ms}ms</strong> • 🚀 ${
-            r.demo ? 'Speed: <strong>instant</strong> (template, not tokens)' :
-            `Speed: <strong>${r.tok_per_sec} tok/s</strong> • ⏱️ ${r.ms_per_token} ms/tok`}</div>
-          <div style="font-size:0.82rem;margin-bottom:4px;">Accuracy: <strong>${r.accuracy_score}%</strong>${
-            r.checks ? ` <span class="sub-metric">(${r.checks} checks passed)</span>` : ''}</div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${r.accuracy_score}%;"></div></div>
-        </div>`).join('') || '<div class="sub-metric">No results.</div>';
-    }
-
-    async function runLaptopAudit() {
-      const out = document.getElementById('auditOutput');
-      out.textContent = 'Running offline laptop security audit...';
-      try {
-        const res = await fetch('/api/security/audit', { method: 'POST' });
-        const data = await readJsonSafe(res);
-        const analysis = data.ai_analysis || data.report || 'No analysis returned.';
-        out.textContent = `— ANALYSIS (${data.model || 'static'}) —\n${analysis}\n\n` +
-          `— RAW DIAGNOSTICS —\n${data.raw_report || ''}`;
-        toast('Device audit finished', 'ok');
-      } catch (err) {
-        out.textContent = `Audit failed: ${err.message}`;
-        toast('Audit failed', 'err');
-      }
-    }
-
-    async function scanCode() {
-      const code = document.getElementById('codeInput').value;
-      const out = document.getElementById('sastOutput');
-      if (!code.trim()) { toast('Paste some code first', 'info'); return; }
-      out.textContent = 'Scanning code offline...';
-      try {
-        const res = await fetch('/api/security/sast', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code })
-        });
-        const data = await readJsonSafe(res);
-        const findings = data.findings || [];
-        if (!findings.length) {
-          out.textContent = '✅ No issues matched the offline ruleset.\n\n' +
-            (data.neural_review || data.static_summary || '');
-          toast('Scan finished — no findings', 'ok');
-          return;
-        }
-        const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
-        const sorted = [...findings].sort((a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9));
-        out.textContent =
-          `⚠️ ${findings.length} finding(s) — worst first\n\n` +
-          sorted.map(f =>
-            `[${f.severity}] line ${f.line} · ${f.type}\n    ${f.code}\n    fix: ${f.fix}`
-          ).join('\n\n');
-        const critical = findings.filter(f => f.severity === 'CRITICAL').length;
-        toast(`${findings.length} finding(s)${critical ? ` · ${critical} critical` : ''}`, critical ? 'err' : 'info');
-      } catch (err) {
-        out.textContent = `Scan failed: ${err.message}`;
-        toast('SAST scan failed', 'err');
-      }
-    }
-
-    async function patchCode() {
-      const code = document.getElementById('codeInput').value;
-      const out = document.getElementById('sastOutput');
-      out.textContent = 'Auto-patching vulnerabilities...';
-      const res = await fetch('/api/security/patch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code })
-      });
-      const data = await readJsonSafe(res);
-      const patched = data.patched_code || '';
-      if (!patched) {
-        out.textContent = 'No patch produced. A local GGUF model is required for AI auto-patching;\n' +
-          'the rules engine still reports findings in the scan above.';
-        toast('Auto-patch needs a local model', 'info');
-        return;
-      }
-      out.textContent =
-        `--- AUTO-PATCH (${data.model || 'local model'}) ---\n\n${patched}`;
-      document.getElementById('codeInput').value = patched;
-      toast('Patched code written into the editor', 'ok');
-    }
-
-    async function searchCVE() {
-      const query = document.getElementById('cveQuery').value.trim();
-      const out = document.getElementById('cveOutput');
-      if (!query) return;
-      out.textContent = 'Searching offline CVE Vault...';
-      const res = await fetch('/api/security/cve_search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query })
-      });
-      const data = await readJsonSafe(res);
-      const hits = data.results || [];
-      if (!hits.length) {
-        out.textContent = 'No vault matches. Try “sql injection”, “xss”, “cve-2021”, or download the datasets first.';
-        return;
-      }
-      out.textContent = hits.map((hit, i) => {
-        if (typeof hit === 'string') return `${i + 1}. ${hit}`;
-        const title = hit.question || hit.title || hit.cve || hit.id || 'match';
-        const body = hit.answer || hit.description || hit.summary || '';
-        return `${i + 1}. ${title}\n   ${String(body).slice(0, 300)}`;
-      }).join('\n\n');
-    }
-
-    async function downloadCVE() {
-      const out = document.getElementById('cveOutput');
-      out.textContent = 'Downloading & indexing CVE/Security datasets into SSD ROM...';
-      const res = await fetch('/api/security/cve_download', { method: 'POST' });
-      const data = await res.json();
-      out.textContent = `Downloaded & indexed ${data.inserted} security/CVE records into SSD ROM.`;
-    }
-
-
-
-    let editorSourceUrl = '';
-    let editorStack = [];
-    let editorRedoStack = [];
-
-    async function loadEditorPicker() {
-      const picker = document.getElementById('editorPicker');
-      if (!picker) return;
-      const res = await fetch('/api/images');
-      const data = await res.json();
-      picker.innerHTML = '<option value="">-- Pick from SSD Gallery --</option>';
-      (data.images || []).forEach(img => {
-        if (!img.filename.endsWith('.svg')) {
-          const opt = document.createElement('option');
-          opt.value = img.url;
-          opt.textContent = `${img.prompt.slice(0, 32)} (${img.filename})`;
-          picker.appendChild(opt);
-        }
-      });
-      if (!editorSourceUrl && picker.options.length > 1) {
-        picker.selectedIndex = 1;
-        selectEditorImage(picker.value);
-      }
-    }
-
-    function selectEditorImage(url) {
-      if (!url) return;
-      editorSourceUrl = url;
-      editorStack = [url];
-      editorRedoStack = [];
-      showEditorPreview(url, url);
-    }
-
-    function showEditorPreview(beforeUrl, afterUrl) {
-      document.getElementById('splitWrap').style.display = 'block';
-      document.getElementById('splitSlider').style.display = 'block';
-      document.getElementById('editorBeforeImg').src = beforeUrl;
-      document.getElementById('editorAfterImg').src = afterUrl;
-      const dl = document.getElementById('editorDownloadBtn');
-      dl.href = afterUrl;
-      dl.download = afterUrl.split('/').pop();
-      dl.style.display = 'inline-block';
-      updateSplit(document.getElementById('splitSlider').value);
-    }
-
-    function updateSplit(val) {
-      document.getElementById('editorAfterImg').style.clipPath = `inset(0 0 0 ${val}%)`;
-    }
-
-    function uploadEditorImage(file) {
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const res = await fetch('/api/image/upload', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ data_url: reader.result, filename: file.name })
-        });
-        const data = await res.json();
-        selectEditorImage(data.url);
-        document.getElementById('editorStatus').textContent = `Loaded: ${data.filename}`;
-        loadEditorPicker();
-      };
-      reader.readAsDataURL(file);
-    }
-
-    async function runImageEdit(presetCmd = null) {
-      const cmdInput = document.getElementById('editorCommand');
-      const command = presetCmd || cmdInput.value.trim();
-      if (!editorSourceUrl) {
-        document.getElementById('editorStatus').textContent = 'Please upload or select an image first.';
-        return;
-      }
-      if (!command) return;
-      document.getElementById('editorStatus').textContent = `Applying "${command}"...`;
-      const res = await fetch('/api/image/edit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image_url: editorSourceUrl, command })
-      });
-      const data = await res.json();
-      if (data.error) {
-        document.getElementById('editorStatus').textContent = `Error: ${data.error}`;
-        return;
-      }
-      editorStack.push(data.url);
-      editorRedoStack = [];
-      showEditorPreview(editorSourceUrl, data.url);
-      document.getElementById('editorStatus').textContent = `✅ ${data.mode} in ${data.latency_ms}ms (${data.filename})`;
-    }
-
-    function undoEdit() {
-      if (editorStack.length <= 1) return;
-      editorRedoStack.push(editorStack.pop());
-      const cur = editorStack[editorStack.length - 1];
-      showEditorPreview(editorSourceUrl, cur);
-    }
-
-    function redoEdit() {
-      if (editorRedoStack.length === 0) return;
-      const next = editorRedoStack.pop();
-      editorStack.push(next);
-      showEditorPreview(editorSourceUrl, next);
-    }
-
-    function useEditedAsSource() {
-      if (editorStack.length === 0) return;
-      editorSourceUrl = editorStack[editorStack.length - 1];
-      showEditorPreview(editorSourceUrl, editorSourceUrl);
-      document.getElementById('editorStatus').textContent = 'Chaining edits onto current result.';
-    }
-
-    function _decodeCodeB64(b64) {
-      const raw = decodeURIComponent(escape(atob(b64)));
-      return raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-    }
-
-    function copyCodeBlock(btn, b64) {
-      navigator.clipboard.writeText(_decodeCodeB64(b64));
-      btn.textContent = '✓ Copied';
-      setTimeout(() => btn.textContent = '📋 Copy', 1500);
-    }
-
-    async function runCodeBlock(btn, b64, label = 'PYTHON') {
-      const code = _decodeCodeB64(b64);
-      const wrap = btn.closest('.code-block-wrap');
-      const outEl = wrap.querySelector('.sandbox-out');
-      outEl.style.display = 'block';
-      if (label === 'TERMINAL') {
-        outEl.style.color = '#94a3b8';
-        outEl.textContent = '⏳ Running in Read-Only Terminal...';
-        const lines = code.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('REM'));
-        const outputs = [];
-        for (const cmdLine of lines) {
-          const res = await fetch('/api/sandbox_run', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode: 'terminal', code: cmdLine })
-          });
-          const data = await res.json();
-          outputs.push(`$ ${cmdLine}\n${data.stdout || data.stderr || '(OK)'}`);
-        }
-        outEl.style.color = '#34d399';
-        outEl.textContent = outputs.join('\n\n');
-        return;
-      }
-      const trimmed = code.trim().toLowerCase();
-      if (trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html') || trimmed.includes('<canvas')) {
-        outEl.innerHTML = '';
-        const iframe = document.createElement('iframe');
-        iframe.setAttribute('sandbox', 'allow-scripts');
-        iframe.style.cssText = 'width:100%;height:420px;border:1px solid #38bdf8;border-radius:8px;background:#090d16;';
-        iframe.srcdoc = code;
-        outEl.appendChild(iframe);
-        return;
-      }
-      outEl.style.color = '#94a3b8';
-      outEl.textContent = '⏳ Running in isolated Read-Only sandbox...';
-      try {
-        const res = await fetch('/api/sandbox_run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'python', code })
-        });
-        const data = await res.json();
-        outEl.style.color = data.ok ? '#34d399' : '#f87171';
-        const body = [data.stdout, data.stderr].filter(Boolean).join('\n') || '(No output)';
-        outEl.textContent = `[${data.ok ? 'OK' : 'ERROR'} | ${data.elapsed_ms}ms]\n${body}`;
-      } catch (e) {
-        outEl.style.color = '#f87171';
-        outEl.textContent = 'Sandbox request failed: ' + e;
-      }
-    }
-
-    /* ---------------- sandbox studio ---------------- */
-    let sandboxMode = 'code';
-    let sandboxOutputMode = 'console';
-
-    function sandboxStatus(text, kind) {
-      const el = document.getElementById('sandboxStatus');
-      if (!el) return;
-      el.textContent = text;
-      el.className = 'run-status ' + (kind || 'idle');
-    }
-
-    function sandboxUpdateLineNums() {
-      const ed = document.getElementById('sandboxEditor');
-      const nums = document.getElementById('sandboxLineNums');
-      if (!ed || !nums) return;
-      const n = Math.max(1, ed.value.split('\n').length);
-      let out = '';
-      for (let i = 1; i <= n; i++) out += i + '\n';
-      nums.textContent = out.trimEnd();
-      nums.scrollTop = ed.scrollTop;
-    }
-
-    function sandboxSetOutput(which) {
-      sandboxOutputMode = which;
-      const consoleEl = document.getElementById('sandboxConsole');
-      const frame = document.getElementById('sandboxFrame');
-      const tabC = document.getElementById('outTabConsole');
-      const tabP = document.getElementById('outTabPreview');
-      if (tabC) tabC.classList.toggle('active', which === 'console');
-      if (tabP) tabP.classList.toggle('active', which === 'preview');
-      if (consoleEl) consoleEl.style.display = which === 'console' ? 'block' : 'none';
-      if (frame) frame.style.display = which === 'preview' ? 'block' : 'none';
-    }
-
-    function sandboxSetMode(mode) {
-      sandboxMode = mode === 'terminal' ? 'terminal' : 'code';
-      document.getElementById('sandboxModeCode')?.classList.toggle('active', sandboxMode === 'code');
-      document.getElementById('sandboxModeTerm')?.classList.toggle('active', sandboxMode === 'terminal');
-      document.getElementById('sandboxModeCode')?.setAttribute('aria-selected', sandboxMode === 'code' ? 'true' : 'false');
-      document.getElementById('sandboxModeTerm')?.setAttribute('aria-selected', sandboxMode === 'terminal' ? 'true' : 'false');
-      const ed = document.getElementById('sandboxEditor');
-      const file = document.getElementById('sandboxFileName');
-      const meta = document.getElementById('sandboxEditorMeta');
-      if (!ed) return;
-      if (sandboxMode === 'terminal') {
-        if (!ed.value.trim().startsWith('!')) ed.value = '!whoami';
-        if (file) file.textContent = 'shell';
-        if (meta) meta.textContent = 'read-only commands';
-        ed.placeholder = '!command — one read-only command per line (ls, pwd, python --version)';
-        toast('Shell mode — each line runs read-only in the sandbox', 'info', 2400);
-      } else {
-        ed.value = ed.value.replace(/^!/gm, '');
-        if (file) file.textContent = 'main.py';
-        if (meta) meta.textContent = 'python · utf-8';
-        ed.placeholder = '# Python or HTML5/JS — then Run (Ctrl+Enter)';
-      }
-      sandboxUpdateLineNums();
-      focusNoJump(ed);
-    }
-
-    function clearSandbox() {
-      const ed = document.getElementById('sandboxEditor');
-      const out = document.getElementById('sandboxConsole');
-      const frame = document.getElementById('sandboxFrame');
-      if (ed) ed.value = '';
-      if (out) out.textContent = 'Cleared. Write code above and press Run.';
-      if (frame) frame.srcdoc = '';
-      sandboxSetOutput('console');
-      sandboxStatus('idle', 'idle');
-      sandboxUpdateLineNums();
-    }
-
-    function sandboxFillCommand(cmd, autoRun) {
-      const input = document.getElementById('terminalCmdInput');
-      if (input) { input.value = cmd; input.focus(); }
-      sandboxSetOutput('console');
-      if (autoRun) runTerminalCommand(cmd);
-    }
-
-    function renderSandboxQuickCmds(platform) {
-      const host = document.getElementById('sandboxQuickCmds');
-      if (!host) return;
-      const win = String(platform || navigator.platform || '').toLowerCase().includes('win');
-      const cmds = win
-        ? [['$ whoami', 'whoami'], ['$ dir', 'dir'], ['$ ipconfig', 'ipconfig'], ['$ tasklist', 'tasklist']]
-        : [['$ whoami', 'whoami'], ['$ ls -la', 'ls -la'], ['$ ip addr', 'ip addr'], ['$ ps aux', 'ps aux']];
-      host.innerHTML = '<span class="tpl-hint">Quick shell</span>' + cmds
-        .map(([label, cmd]) => `<button type="button" class="tpl-chip" onclick="sandboxFillCommand('${cmd.replace(/'/g, "\\'")}', true)">${label}</button>`)
-        .join('') +
-        `<button type="button" class="tpl-chip" onclick="sandboxFillCommand('!python3 -c \\'print(2**10)\\'' , true)">🐍 Python</button>`;
-    }
-
-    function ideRenderTabs() {
-      const bar = document.getElementById('ideTabs');
-      bar.innerHTML = '';
-      ideOpenTabs.forEach(t => {
-        const tab = document.createElement('div');
-        const active = t.path === ideActivePath;
-        tab.style.cssText = `padding:6px 10px;font-size:0.78rem;cursor:pointer;display:flex;align-items:center;gap:6px;border-right:1px solid #2d2d2d;background:${active ? '#1e1e1e' : '#2d2d2d'};color:${active ? '#fff' : '#9cdcfe'};`;
-        tab.onclick = () => { ideActivePath = t.path; ideRenderTabs(); };
-        tab.innerHTML = `<span>${t.dirty ? '● ' : ''}${t.name}</span><span onclick="event.stopPropagation();ideCloseTab('${t.path.replace(/\\/g, '\\\\')}')" style="color:#858585;">×</span>`;
-        bar.appendChild(tab);
-      });
-      const cur = ideOpenTabs.find(t => t.path === ideActivePath);
-      const ed = document.getElementById('ideEditor');
-      ed.value = cur ? cur.content : '';
-      document.getElementById('ideActivePath').textContent = cur ? cur.path : 'No file open';
-      ideUpdateLineNums();
-      if (cur && cur.name.toLowerCase().endsWith('.html')) {
-        document.getElementById('idePreviewFrame').srcdoc = cur.content;
-      }
-    }
-
-    function ideCloseTab(path) {
-      ideOpenTabs = ideOpenTabs.filter(t => t.path !== path);
-      if (ideActivePath === path) ideActivePath = ideOpenTabs.length ? ideOpenTabs[0].path : null;
-      ideRenderTabs();
-    }
-
-    function ideOnEdit() {
-      const cur = ideOpenTabs.find(t => t.path === ideActivePath);
-      if (cur) {
-        cur.content = document.getElementById('ideEditor').value;
-        cur.dirty = true;
-        ideRenderTabs();
-      }
-      ideUpdateLineNums();
-    }
-
-    function ideUpdateLineNums() {
-      const lines = document.getElementById('ideEditor').value.split('\n').length;
-      document.getElementById('ideLineNums').textContent = Array.from({length: lines}, (_, i) => i + 1).join('\n');
-    }
-
-    function ideUpdateCursor() {
-      const ed = document.getElementById('ideEditor');
-      const upTo = ed.value.substring(0, ed.selectionStart).split('\n');
-      document.getElementById('ideCursorPos').textContent = `Ln ${upTo.length}, Col ${upTo[upTo.length - 1].length + 1}`;
-    }
-
-    async function ideSaveActive() {
-      const cur = ideOpenTabs.find(t => t.path === ideActivePath);
-      if (!cur) return;
-      const res = await fetch('/api/ide/files', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action:'save', path: cur.path, content: cur.content }) });
-      const data = await res.json();
-      if (data.ok) { cur.dirty = false; ideRenderTabs(); }
-    }
-
-    function ideTermKey(e) {
-      const inp = document.getElementById('ideTermInput');
-      if (e.key === 'Enter') {
-        const cmd = inp.value.trim();
-        if (!cmd) return;
-        ideTermHistory.push(cmd);
-        ideTermHistIdx = ideTermHistory.length;
-        inp.value = '';
-        ideRunTerminal(cmd);
-      } else if (e.key === 'ArrowUp' && ideTermHistIdx > 0) {
-        ideTermHistIdx--;
-        inp.value = ideTermHistory[ideTermHistIdx];
-      } else if (e.key === 'ArrowDown' && ideTermHistIdx < ideTermHistory.length - 1) {
-        ideTermHistIdx++;
-        inp.value = ideTermHistory[ideTermHistIdx];
-      }
-    }
-
-    async function ideRunTerminal(cmd = null, runFile = null) {
-      const out = document.getElementById('ideTermOut');
-      const res = await fetch('/api/ide/terminal', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ cmd, run_file: runFile }) });
-      const data = await res.json();
-      document.getElementById('ideTermCwd').textContent = data.cwd || '';
-      if (data.stderr) ideLastError = data.stderr;
-      const text = [cmd ? `PS> ${cmd}` : `▶ Running ${runFile}`, data.stdout, data.stderr].filter(Boolean).join('\n');
-      out.textContent += (out.textContent ? '\n' : '') + text + '\n';
-      out.scrollTop = out.scrollHeight;
-    }
-
-    async function ideRunActiveFile() {
-      if (!ideActivePath) return;
-      await ideSaveActive();
-      ideRunTerminal(null, ideActivePath);
-    }
-
-    function ideSwitchRight(which) {
-      document.getElementById('ideAiPane').style.display = which === 'ai' ? 'flex' : 'none';
-      document.getElementById('idePreviewPane').style.display = which === 'preview' ? 'flex' : 'none';
-      document.getElementById('ideRightAiBtn').style.background = which === 'ai' ? '#094771' : '';
-      document.getElementById('ideRightPrevBtn').style.background = which === 'preview' ? '#094771' : '';
-    }
-
-
-    /* ---------------- settings (benchmark / engine / workspace) ---------------- */
-    let settingsLoadedAt = 0;
-
-    function openSettings(pane = 'benchmark', opts) {
-      const modal = document.getElementById('settingsModal');
-      if (!modal) return;
-      modal.classList.add('open');
-      document.body.classList.add('modal-open');
-      settingsTab(pane);
-      loadSettings(true);
-      if (!(opts && opts.silent)) {
-        pushRoute('/settings?tab=' + encodeURIComponent(pane));
-        setDocTitle('Settings');
-      }
-    }
-
-    function closeSettings(opts) {
-      const modal = document.getElementById('settingsModal');
-      if (!modal) return;
-      modal.classList.remove('open');
-      document.body.classList.remove('modal-open');
-      if (!(opts && opts.silent)) {
-        pushRoute(TAB_URL[currentTabName()] || '/chat');
-        setDocTitle(NAV_TITLE[currentTabName()] || '');
-      }
-    }
-
-    function settingsTab(pane) {
-      document.querySelectorAll('.settings-tab').forEach(btn => {
-        const on = btn.dataset.pane === pane;
-        btn.classList.toggle('active', on);
-        btn.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      document.querySelectorAll('.settings-pane').forEach(sec => {
-        sec.classList.toggle('active', sec.id === 'setPane-' + pane);
-      });
-      document.querySelector('.settings-panel')?.classList.toggle('wide', pane === 'security');
-      if (document.getElementById('settingsModal')?.classList.contains('open')) {
-        pushRoute('/settings?tab=' + encodeURIComponent(pane), true);
-      }
-    }
-
-    function setRow(label, value) {
-      return `<div class="set-row"><span>${label}</span><span>${value}</span></div>`;
-    }
-
-    async function loadSettings(force = false) {
-      const now = Date.now();
-      if (!force && now - settingsLoadedAt < 1500) return;
-      settingsLoadedAt = now;
-      try {
-        const status = await (await fetch('/api/status')).json();
-        const brain = status.demo_brain || status.brains || {};
-        const storage = status.storage || {};
-        const harvester = status.harvester || {};
-
-        document.getElementById('setTopics').textContent = brain.knowledge_topics ?? '—';
-        document.getElementById('setRecipes').textContent = brain.code_recipes ?? '—';
-
-        document.getElementById('setEngine').innerHTML = [
-          setRow('Engine', brain.name || 'Argon Demo Brain'),
-          setRow('Version', brain.version || '—'),
-          setRow('Weights installed', brain.active ? 'yes' : 'none (demo brain)'),
-          setRow('Knowledge topics', brain.knowledge_topics ?? '—'),
-          setRow('Code recipes', brain.code_recipes ?? '—'),
-          setRow('Memory facts', brain.memory_facts ?? 0),
-          setRow('Last measured latency', (brain.latency_ms ? brain.latency_ms.toFixed(2) + ' ms' : 'idle')),
-        ].join('');
-        document.getElementById('setEngine').insertAdjacentHTML('beforeend',
-          `<p class="set-note" style="margin-top:8px;">${brain.note || 'Answers come from local computation, a curated knowledge base and code recipes.'}</p>`);
-
-        document.getElementById('setWorkspace').innerHTML = [
-          setRow('ROM database', storage.db_path || 'argon_rom.db'),
-          setRow('Database size', (storage.db_size_mb ?? 0) + ' MB'),
-          setRow('Rows stored', (storage.total_rows ?? 0).toLocaleString()),
-          setRow('Free disk', (storage.free_disk_gb ?? 0) + ' GB'),
-          setRow('Storage guard', storage.safe ? 'ok' : 'paused (low disk)'),
-          setRow('Harvester', harvester.status || 'idle'),
-        ].join('');
-      } catch (err) {
-        document.getElementById('setEngine').innerHTML = `<div class="set-note">Could not read settings: ${err.message}</div>`;
-      }
-      await settingsRunBenchmark(true);
-    }
-
-    async function settingsRunBenchmark(quiet = false) {
-      const btn = document.getElementById('setBenchRun');
-      const note = document.getElementById('setBenchStatus');
-      if (btn) { btn.disabled = true; btn.textContent = '⏳ Running…'; }
-      try {
-        const res = await fetch('/api/benchmark/run', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target: 'all' })
-        });
-        const data = await readJsonSafe(res);
-        const row = (data.results || [])[0] || {};
-        document.getElementById('setAcc').textContent = `${row.accuracy_score ?? 0}% (${row.checks || '0/0'})`;
-        document.getElementById('setLat').textContent = `${row.ttft_ms ?? 0} ms`;
-        const checks = row.check_detail || [];
-        const host = document.getElementById('setChecks');
-        if (checks.length) {
-          host.innerHTML = checks.map(c =>
-            `<div class="set-check ${c.ok ? 'pass' : 'fail'}"><span class="mark">${c.ok ? '✓' : '✕'}</span>` +
-            `<span>${c.name}</span><span class="prompt">${c.prompt}</span></div>`).join('');
-        } else {
-          host.innerHTML = '<div class="set-note">This engine reports a score only — install a GGUF for per-check detail.</div>';
-        }
-        if (note) {
-          const passed = checks.filter(c => c.ok).length || row.checks_passed || 0;
-          const total = checks.length || row.checks_total || 0;
-          note.textContent = quiet
-            ? `${passed}/${total} checks passed · measured just now`
-            : `Re-ran ${total} checks · ${row.ttft_ms} ms per turn`;
-        }
-        toast(`Benchmark: ${row.checks || ''} checks passed`, 'ok', 2000);
-      } catch (err) {
-        if (note) note.textContent = 'Benchmark failed: ' + err.message;
-        toast('Benchmark failed', 'err');
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '▶ Run benchmark'; }
-      }
-    }
-
-    document.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); openSettings(); }
-      if (e.key === 'Escape') closeSettings();
-    });
-
-    /* ---------------- coding agent: Auto / Turbo / Request review ---------------- */
-    let agentMode = 'auto';
-    let agentToken = null;
-    let agentBusy = false;
-
-    const AGENT_MODE_HINT = {
-      auto: 'Auto — the agent plans, edits and runs, then shows you the diff.',
-      turbo: 'Turbo — applies immediately with minimal narration.',
-      review: 'Request review — proposes the diff and waits for your approval.'
-    };
-
-    function agentSetMode(mode) {
-      agentMode = mode;
-      document.querySelectorAll('.agent-mode').forEach(btn => {
-        const on = btn.dataset.mode === mode;
-        btn.classList.toggle('active', on);
-        btn.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      toast(AGENT_MODE_HINT[mode] || mode, 'info', 2200);
-    }
-
-    function agentKey(e) {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        agentRun();
-      }
-    }
-
-    function agentQuick(prompt) {
-      const el = document.getElementById('agentPrompt');
-      if (el) el.value = prompt;
-      agentRun();
-    }
-
-    function agentActiveTab() {
-      return ideOpenTabs.find(t => t.path === ideActivePath) || null;
-    }
-
-    function agentClearEmpty() {
-      const empty = document.querySelector('#agentTranscript .agent-empty');
-      if (empty) empty.remove();
-    }
-
-    function agentAppend(html, className) {
-      agentClearEmpty();
-      const host = document.getElementById('agentTranscript');
-      const wrap = document.createElement('div');
-      if (className) wrap.className = className;
-      wrap.innerHTML = html;
-      host.appendChild(wrap);
-      host.scrollTop = host.scrollHeight;
-      return wrap;
-    }
-
-    function agentStepRow(step) {
-      const icon = { edit: '✏️', note: '📄', run: '▶', read: '👁', error: '⚠️' }[step.kind] || '•';
-      const head = document.createElement('div');
-      head.className = 'agent-step-head';
-      const iconEl = document.createElement('span');
-      iconEl.className = 'agent-step-icon';
-      iconEl.textContent = icon;
-      const title = document.createElement('span');
-      title.className = 'agent-step-title';
-      title.textContent = step.title || step.kind || 'step';
-      head.appendChild(iconEl);
-      head.appendChild(title);
-      if (step.status) {
-        const chip = document.createElement('span');
-        chip.className = 'agent-status ' + step.status;
-        chip.textContent = step.status;
-        head.appendChild(chip);
-      }
-      const row = document.createElement('div');
-      row.className = 'agent-step' + (step.kind === 'error' ? ' error' : '');
-      row.appendChild(head);
-      if (step.path) {
-        const path = document.createElement('div');
-        path.className = 'agent-step-path';
-        path.textContent = step.path;
-        row.appendChild(path);
-      }
-      if (step.notes) {
-        const body = document.createElement('div');
-        body.className = 'agent-step-body';
-        body.innerHTML = renderRichMarkdown(step.notes);
-        row.appendChild(body);
-      }
-      if (step.diff) {
-        const pre = document.createElement('pre');
-        pre.className = 'agent-diff';
-        pre.textContent = step.diff;
-        row.appendChild(pre);
-      }
-      agentClearEmpty();
-      const host = document.getElementById('agentTranscript');
-      host.appendChild(row);
-      host.scrollTop = host.scrollHeight;
-      return row;
-    }
-
-    async function agentReloadFile(path) {
-      const tab = ideOpenTabs.find(t => t.path === path);
-      if (!tab) return;
-      try {
-        const res = await fetch('/api/ide/files', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'read', path })
-        });
-        const data = await readJsonSafe(res);
-        if (typeof data.content === 'string') {
-          tab.content = data.content;
-          tab.dirty = false;
-        }
-        ideRenderTabs();
-      } catch (e) {}
-    }
-
-    async function agentRun() {
-      if (agentBusy) return;
-      const input = document.getElementById('agentPrompt');
-      const prompt = (input && input.value || '').trim();
-      if (!prompt) { toast('Tell the agent what to do first', 'info'); return; }
-
-      agentBusy = true;
-      agentToken = null;
-      const sendBtn = document.getElementById('agentSend');
-      if (sendBtn) sendBtn.disabled = true;
-      const reviewCard = document.getElementById('agentReview');
-      if (reviewCard) reviewCard.style.display = 'none';
-
-      const cur = agentActiveTab();
-      agentAppend(`<div class="agent-step-head"><span class="agent-step-icon">🧠</span><span class="agent-step-title">Working in ${agentMode} mode…</span></div>`, 'agent-step');
-
-      try {
-        const res = await fetch('/api/ide/agent', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt,
-            mode: agentMode,
-            path: cur ? cur.path : null,
-            cwd: ideCwd || null,
-            content: cur ? cur.content : null
-          })
-        });
-        const data = await readJsonSafe(res);
-        const host = document.getElementById('agentTranscript');
-        if (host && host.lastElementChild && /Working in/.test(host.lastElementChild.textContent)) {
-          host.removeChild(host.lastElementChild);
-        }
-        if (!data.ok) {
-          agentStepRow({ kind: 'error', title: data.error || 'The agent could not complete that.' });
-          toast(data.error || 'Agent failed', 'err');
-          return;
-        }
-        if (Array.isArray(data.plan) && data.plan.length) {
-          agentAppend(`<div class="agent-plan">${data.plan.map((p, i) => `${i + 1}. ${p}`).join('  ·  ')}</div>`);
-        }
-        (data.steps || []).forEach(agentStepRow);
-        (data.touched || []).forEach(p => agentReloadFile(p));
-
-        if (data.awaiting_review && data.staged_id) {
-          agentToken = data.staged_id;
-          const diffHost = document.getElementById('agentDiff');
-          diffHost.textContent = (data.steps || []).map(x => x.diff).filter(Boolean).join('\n\n') || '(no textual diff)';
-          document.getElementById('agentReviewMeta').textContent = `· ${data.ms} ms`;
-          reviewCard.style.display = 'flex';
-          toast('Review the diff, then apply or reject', 'info');
-        } else if (data.staged_id && (data.touched || []).length) {
-          agentToken = data.staged_id;
-          const undo = document.createElement('button');
-          undo.className = 'agent-chip';
-          undo.textContent = '↩ Undo this run';
-          undo.onclick = agentUndo;
-          const host = document.getElementById('agentTranscript');
-          const row = document.createElement('div');
-          row.className = 'agent-plan';
-          row.appendChild(undo);
-          host.appendChild(row);
-          host.scrollTop = host.scrollHeight;
-          toast('Agent applied the changes', 'ok');
-        } else if ((data.steps || []).some(step => step.kind === 'note')) {
-          toast('Agent finished', 'ok');
-        }
-        if (input) input.value = '';
-      } catch (err) {
-        agentStepRow({ kind: 'error', title: 'Agent request failed: ' + err.message });
-        toast('Agent request failed', 'err');
-      } finally {
-        agentBusy = false;
-        if (sendBtn) sendBtn.disabled = false;
-      }
-    }
-
-    async function agentApprove() {
-      if (!agentToken) return;
-      const res = await fetch('/api/ide/agent/apply', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: agentToken })
-      });
-      const data = await readJsonSafe(res);
-      document.getElementById('agentReview').style.display = 'none';
-      if (!data.ok) { toast(data.error || 'Could not apply', 'err'); return; }
-      (data.touched || []).forEach(p => agentReloadFile(p));
-      agentStepRow({ kind: 'note', title: 'Applied', notes: `Wrote ${(data.touched || []).length} file(s): ` +
-        (data.touched || []).map(p => '`' + p.split('/').pop() + '`').join(', ') });
-      toast('Changes applied', 'ok');
-    }
-
-    async function agentReject() {
-      if (agentToken) {
-        await fetch('/api/ide/agent/discard', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: agentToken })
-        }).catch(() => {});
-      }
-      agentToken = null;
-      document.getElementById('agentReview').style.display = 'none';
-      agentStepRow({ kind: 'note', title: 'Rejected', notes: 'No files were written.' });
-      toast('Changes discarded', 'info');
-    }
-
-    async function agentUndo() {
-      if (!agentToken) { toast('Nothing to undo in this session', 'info'); return; }
-      const res = await fetch('/api/ide/agent/revert', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: agentToken })
-      });
-      const data = await readJsonSafe(res);
-      if (!data.ok) { toast(data.error || 'Undo failed', 'err'); return; }
-      (data.reverted || []).forEach(p => agentReloadFile(p));
-      agentStepRow({ kind: 'note', title: 'Reverted', notes: 'Restored the files to their previous contents.' });
-      agentToken = null;
-      toast('Reverted', 'ok');
-    }
-
-    // === VS CODE + ANTIGRAVITY IDE LOGIC ===
-    let ideInitialized = false;
-    let ideCwd = '';
-    let ideParent = '';
-    let ideOpenTabs = []; // { path, name, content, dirty }
-    let ideActivePath = null;
-    let ideTermHistory = [];
-    let ideTermHistIdx = -1;
-    let ideLastError = '';
-    let ideLastAiCode = '';
-
-    async function ideInit() {
-      if (ideInitialized) return;
-      ideInitialized = true;
-      await ideLoadDir('');
-      const ed = document.getElementById('ideEditor');
-      ed.addEventListener('keydown', (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-          e.preventDefault();
-          ideSaveActive();
-        } else if (e.key === 'Tab') {
-          e.preventDefault();
-          const s = ed.selectionStart, end = ed.selectionEnd;
-          ed.value = ed.value.substring(0, s) + '    ' + ed.value.substring(end);
-          ed.selectionStart = ed.selectionEnd = s + 4;
-          ideOnEdit();
-        }
-      });
-    }
-
-    async function ideLoadDir(path = null) {
-      const target = path !== null ? path : (document.getElementById('idePathInput').value.trim() || ideCwd);
-      const res = await fetch('/api/ide/files?path=' + encodeURIComponent(target));
-      const data = await res.json();
-      ideCwd = data.cwd || target;
-      ideParent = data.parent || ideCwd;
-      document.getElementById('idePathInput').value = ideCwd;
-      document.getElementById('ideTermCwd').textContent = ideCwd;
-      const list = document.getElementById('ideFileList');
-      list.innerHTML = '';
-      (data.items || []).forEach(it => {
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:4px 6px;border-radius:5px;cursor:pointer;';
-        row.onmouseenter = () => row.style.background = '#2a2d2e';
-        row.onmouseleave = () => row.style.background = 'transparent';
-        const label = document.createElement('span');
-        label.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-        label.textContent = (it.is_dir ? '📁 ' : '📄 ') + it.name;
-        label.onclick = () => it.is_dir ? ideLoadDir(it.path) : ideOpenFile(it.path, it.name);
-        const del = document.createElement('button');
-        del.textContent = '🗑';
-        del.title = 'Delete';
-        del.style.cssText = 'background:transparent;border:none;color:#858585;cursor:pointer;font-size:0.72rem;';
-        del.onclick = async (e) => {
-          e.stopPropagation();
-          await fetch('/api/ide/files', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action:'delete', path: it.path }) });
-          ideLoadDir(ideCwd);
-        };
-        row.appendChild(label);
-        row.appendChild(del);
-        list.appendChild(row);
-      });
-    }
-
-    function ideGoUp() { if (ideParent) ideLoadDir(ideParent); }
-
-    async function ideCreateFile() {
-      const name = prompt('New file name:');
-      if (!name) return;
-      const sep = ideCwd.endsWith('\\') ? '' : '\\';
-      await fetch('/api/ide/files', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action:'create_file', path: ideCwd + sep + name }) });
-      ideLoadDir(ideCwd);
-    }
-
-    async function ideCreateFolder() {
-      const name = prompt('New folder name:');
-      if (!name) return;
-      const sep = ideCwd.endsWith('\\') ? '' : '\\';
-      await fetch('/api/ide/files', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action:'create_folder', path: ideCwd + sep + name }) });
-      ideLoadDir(ideCwd);
-    }
-
-    async function ideOpenFile(path, name) {
-      const existing = ideOpenTabs.find(t => t.path === path);
-      if (!existing) {
-        const res = await fetch('/api/ide/files', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action:'read', path }) });
-        const data = await res.json();
-        if (data.error) { toast(data.error, 'err'); return; }
-        ideOpenTabs.push({ path, name, content: data.content, dirty: false });
-      }
-      ideActivePath = path;
-      ideRenderTabs();
-    }
-
-    async function loadVideoStudio() {
-      const res = await fetch('/api/video/status');
-      const data = await res.json();
-      document.getElementById('videoQuotaText').textContent =
-        `Models: ${data.models_gb} GB • Videos: ${data.videos_gb} GB • Free Budget: ${data.free_budget_gb} GB / ${data.budget_gb} GB`;
-      document.getElementById('videoQuotaBar').style.width = `${Math.min(100, (data.used_gb / data.budget_gb) * 100)}%`;
-
-      const mList = document.getElementById('videoModelsList');
-      mList.innerHTML = '';
-      (data.models || []).forEach(m => {
-        const badge = m.installed
-          ? `<span style="color:#34d399;font-size:0.74rem;">✅ Installed (${m.size_gb} GB)</span>`
-          : (m.downloading
-              ? `<span style="color:#38bdf8;font-size:0.74rem;">⏳ ${m.progress}% (${m.speed_mb_s} MB/s)</span>`
-              : `<button class="btn-subtle" onclick="downloadVideoModel('${m.filename}')" style="font-size:0.72rem;padding:3px 8px;">📥 Download (${m.expected_gb} GB)</button>`);
-        mList.insertAdjacentHTML('beforeend', `<div class="card" style="padding:8px;"><div style="font-size:0.78rem;font-weight:600;">${m.label}</div><div>${badge}</div></div>`);
-      });
-
-      const vGrid = document.getElementById('videoGrid');
-      vGrid.innerHTML = '';
-      (data.videos || []).forEach(v => {
-        const isMp4 = v.filename.endsWith('.mp4');
-        const media = isMp4
-          ? `<video src="${v.url}" controls loop style="width:100%;border-radius:8px;"></video>`
-          : `<img src="${v.url}" style="width:100%;border-radius:8px;" />`;
-        vGrid.insertAdjacentHTML('beforeend', `<div class="gallery-card">${media}<div class="gallery-prompt">${v.filename} (${v.size_mb} MB)</div></div>`);
-      });
-    }
-
-    async function downloadVideoModel(filename) {
-      await fetch('/api/video/download', {
-        method: 'POST',
-        headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ filename })
-      });
-      loadVideoStudio();
-      setTimeout(loadVideoStudio, 2000);
-    }
-
-    async function runVideoGen(sourceImage = null, presetPrompt = null) {
-      const prompt = presetPrompt || document.getElementById('videoPrompt').value.trim();
-      if (!prompt) return;
-      const engine = sourceImage ? 'i2v' : document.getElementById('videoEngine').value;
-      const [w, h] = document.getElementById('videoRes').value.split('x').map(Number);
-      document.getElementById('videoStatus').textContent = '⏳ Generating video in Pure SSD ROM Mode...';
-      const res = await fetch('/api/video/generate', {
-        method: 'POST',
-        headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ prompt, engine, width: w, height: h, source_image: sourceImage })
-      });
-      const data = await res.json();
-      document.getElementById('videoStatus').textContent = `✅ ${data.engine} in ${data.latency_ms}ms (${data.filename})`;
-      const wrap = document.getElementById('videoPlayerWrap');
-      const vid = document.getElementById('videoPlayer');
-      const webp = document.getElementById('videoWebpPlayer');
-      wrap.style.display = 'block';
-      if (data.filename.endsWith('.mp4')) {
-        vid.style.display = 'block'; webp.style.display = 'none'; vid.src = data.url;
-      } else {
-        webp.style.display = 'block'; vid.style.display = 'none'; webp.src = data.url;
-      }
-      loadVideoStudio();
-    }
-
-    function animateImageToVideo(filename, promptText) {
-      switchTab('video');
-      runVideoGen(filename, promptText || 'cinematic motion');
-    }
-
-    renderHistory();
-    sandboxUpdateLineNums();
-    sandboxSetOutput('console');
-    try {
-      if (localStorage.getItem('argon_tools_open') === '0') {
-        document.getElementById('toolsDrawer')?.classList.add('closed');
-        document.getElementById('toolsToggle')?.setAttribute('aria-expanded', 'false');
-      }
-    } catch (e) {}
-    syncLayoutMode();
-    try {
-      const lastTab = localStorage.getItem('argon_last_tab');
-      if (lastTab && lastTab !== 'chat' && document.getElementById('tab-' + lastTab)) {
-        routeSilent = true;
-        switchTab(lastTab, null, { silent: true });
-        routeSilent = false;
-      }
-    } catch (e) {}
-    // Deep links win over the remembered tab: /ide, /settings?tab=security, /models …
-    try { applyRoute(); } catch (e) {}
-    window.addEventListener('popstate', () => {
-      routeSilent = true;
-      try { applyRoute(); } finally { routeSilent = false; }
-    });
-    openChatFromHash();
-    setInterval(fetchTelemetry, 2000);
-    initUiExtras();
-  async function downloadFluxRom() {
-    const el = document.getElementById('fluxDlProg');
-    if (el) el.textContent = 'Starting download...';
-    await fetch('/api/flux/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    const timer = setInterval(async () => {
-      try {
-        const res = await fetch('/api/flux/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        const d = await res.json();
-        const dl = d.download || {};
-        if (el) {
-          el.textContent = dl.error
-            ? 'Error: ' + dl.error + ' (Switch top bar to 🌐 ONLINE to download)'
-            : `${dl.current_file || ''} (${dl.file_index || 0}/${dl.total_files || 4}) - ${dl.progress_pct || 0}% (${dl.downloaded_mb || 0} MB)`;
-        }
-        if (!dl.downloading) {
-          clearInterval(timer);
-          if (dl.ready) fetchTelemetry();
-        }
-      } catch (e) { clearInterval(timer); }
-    }, 1500);
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      toast('Chats exported ✓');
+    } catch (_) { toast('Export failed'); }
+  };
+})();
+
+/* ---------------- pals & generation settings ---------------- */
+const PAL_COLORS = ['grey', 'mono', 'sky', 'blue', 'green', 'pink', 'orange', 'wine'];
+const TALENT_FALLBACK = {html_preview: false, math: true, datetime: true, web_search: true, read_page: true};
+const GEN_FALLBACK = {n_predict: 256, include_thinking: true, temperature: 0.3, top_k: 40, top_p: 0.95, min_p: 0.05, xtc_threshold: 0.1, xtc_probability: 0, typical_p: 1, penalty_last_n: 64, penalty_repeat: 1, penalty_freq: 0, penalty_present: 0, mirostat: 0, seed: -1, jinja: false};
+const GEN_SYSTEM_FALLBACK = Object.assign({}, GEN_FALLBACK, {n_predict: 0, temperature: 0.7, jinja: true});
+let palsCache = [], globalGen = Object.assign({}, GEN_FALLBACK), systemGen = Object.assign({}, GEN_SYSTEM_FALLBACK);
+let activePalId = null;
+let thinkOn = true;
+try { thinkOn = localStorage.getItem('saathi_think') !== '0'; } catch (_) {}
+function paintThinkBtn() { const b = $('thinkBtn'); if (b) b.classList.toggle('think-on', thinkOn); }
+function syncThinkFromGen() {
+  try { if (localStorage.getItem('saathi_think') == null) thinkOn = globalGen.include_thinking !== false; } catch (_) {}
+  paintThinkBtn();
+}
+try { const v = parseInt(localStorage.getItem('saathi_active_pal') || '', 10); if (v > 0) activePalId = v; } catch (_) {}
+function activePal() { return palsCache.find(p => p.id === activePalId) || null; }
+function paintAiContent(el, text, who) {
+  el.dataset.raw = text || '';
+  const pal = activePal();
+  const raw = String(text || '');
+  const thinkRe = /<think>([\s\S]*?)<\/think>/g;
+  if (who === 'ai' && thinkRe.test(raw)) {
+    el.innerHTML = '';
+    const addT = t => { if (t) { const s = document.createElement('span'); s.innerHTML = linkify(t); el.appendChild(s); } };
+    let last = 0, m;
+    while ((m = thinkRe.exec(raw))) {
+      addT(raw.slice(last, m.index));
+      const d = document.createElement('details'); d.className = 'think-box';
+      const sm = document.createElement('summary'); sm.textContent = 'Thinking';
+      const c = document.createElement('div'); c.textContent = m[1].trim();
+      d.appendChild(sm); d.appendChild(c); el.appendChild(d);
+      last = m.index + m[0].length;
+    }
+    addT(raw.slice(last));
+    return;
   }
+  if (who !== 'ai' || !pal || !pal.talents || !pal.talents.html_preview || !raw.includes('```html')) {
+    el.innerHTML = linkify(text); return;
+  }
+  el.innerHTML = '';
+  const re = /```html[^\n]*\n?([\s\S]*?)```/g;
+  let last = 0, m;
+  const addText = t => { if (t) { const s = document.createElement('span'); s.innerHTML = linkify(t); el.appendChild(s); } };
+  while ((m = re.exec(text))) {
+    addText(text.slice(last, m.index));
+    const f = document.createElement('iframe');
+    f.className = 'html-preview'; f.setAttribute('sandbox', ''); f.title = 'HTML preview';
+    f.srcdoc = m[1];
+    el.appendChild(f);
+    last = m.index + m[0].length;
+  }
+  addText(text.slice(last));
+}
+function palWelcomeHtml(pal) {
+  const chips = shuffledCopy(pal.prompts || []).map(q => '<button class="chip" type="button" data-q="' + escH(q) + '">' + escH(q) + '</button>').join('');
+  const head = pal.greeting ? '<h2>' + escH(pal.greeting) + '</h2>' : '<h2>Offline AI chat</h2>';
+  return '<div class="welcome"><div class="orb">' + ICONS.sparkles + '</div>' + head
+    + '<p>New chat with <b>' + escH(pal.name) + '</b> — Saathi Pal, offline.</p>'
+    + (chips ? '<div class="chips">' + chips + '</div>' : '') + '</div>';
+}
+function updatePalBtn() {
+  const btn = $('palBtn'); if (!btn) return;
+  const pal = activePal();
+  btn.innerHTML = '<span class="pal-chev">' + ICONS.chevD + '</span><span class="pal-dot pal-dot-' + (pal ? pal.color : 'grey') + '"></span>Pal: ' + escH(pal ? pal.name : 'None');
+}
+function setActivePal(id) {
+  activePalId = id || null;
+  try {
+    if (activePalId) localStorage.setItem('saathi_active_pal', String(activePalId));
+    else localStorage.removeItem('saathi_active_pal');
+  } catch (_) {}
+  updatePalBtn();
+  if (!box.querySelector('.msg')) showWelcome();
+}
+async function loadPals() {
+  try {
+    const d = await (await fetch('/api/pals')).json();
+    palsCache = d.pals || [];
+    if (d.global_gen) globalGen = Object.assign({}, GEN_FALLBACK, d.global_gen);
+    if (d.system_gen) systemGen = Object.assign({}, GEN_SYSTEM_FALLBACK, d.system_gen);
+  } catch (_) {}
+  if (activePalId && !palsCache.some(p => p.id === activePalId)) activePalId = null;
+  updatePalBtn();
+  renderPalsPage();
+  syncThinkFromGen();
+}
+function palRowEl(pal, onPick) {
+  const row = document.createElement('div');
+  row.className = 'pal-row' + ((!pal && !activePalId) || (pal && pal.id === activePalId) ? ' active' : '');
+  const sub = pal ? (pal.greeting || (pal.prompts || [])[0] || 'Custom pal') : 'Disable active pal';
+  row.innerHTML = '<span class="pal-dot pal-dot-' + (pal ? pal.color : 'grey') + '"></span>'
+    + '<span class="grow"><span>' + escH(pal ? pal.name : 'No Pal') + '</span>'
+    + '<span class="sub" style="display:block">' + escH(sub) + '</span></span>'
+    + ((!pal && !activePalId) || (pal && pal.id === activePalId) ? '<span>✓</span>' : '');
+  row.onclick = () => onPick(pal);
+  if (pal) {
+    const ed = document.createElement('button');
+    ed.type = 'button'; ed.className = 'pal-edit'; ed.textContent = '⚙'; ed.title = 'Edit pal';
+    ed.onclick = ev => { ev.stopPropagation(); openEditPal(pal); };
+    row.appendChild(ed);
+  }
+  return row;
+}
+let pickerTab = 'pals';
+function renderPalsSheet() {
+  $('pickerTabPals').classList.toggle('seg-on', pickerTab === 'pals');
+  $('pickerTabModels').classList.toggle('seg-on', pickerTab === 'models');
+  $('palsSheetList').classList.toggle('hidden', pickerTab !== 'pals');
+  $('pickerModelsList').classList.toggle('hidden', pickerTab !== 'models');
+  if (pickerTab === 'models') { renderPickerModels(); return; }
+  const wrap = $('palsSheetList'); if (!wrap) return;
+  wrap.innerHTML = '';
+  wrap.appendChild(palRowEl(null, () => { setActivePal(null); $('palsSheet').classList.add('hidden'); toast('No pal active'); }));
+  palsCache.forEach(pal => wrap.appendChild(palRowEl(pal, () => {
+    setActivePal(pal.id); $('palsSheet').classList.add('hidden'); toast('Pal: ' + pal.name);
+  })));
+}
+async function renderPickerModels() {
+  const wrap = $('pickerModelsList'); if (!wrap) return;
+  wrap.innerHTML = '<div class="side-empty">Loading models…</div>';
+  let data = null, st = null;
+  try { data = await (await fetch('/api/models')).json(); } catch (_) {}
+  try { st = await (await fetch('/api/status')).json(); } catch (_) {}
+  const installed = ((data && data.models) || []).filter(m => m.installed);
+  wrap.innerHTML = '';
+  if (!installed.length) {
+    const d = document.createElement('div'); d.className = 'side-empty';
+    d.textContent = 'No models downloaded yet.';
+    wrap.appendChild(d);
+  }
+  installed.forEach(m => {
+    const sel = st && (st.selected === m.file || st.model_loaded === m.file);
+    const row = document.createElement('div');
+    row.className = 'pal-row' + (sel ? ' active' : '');
+    const sz = m.installed_mb ? ' · ' + Math.round(m.installed_mb) + ' MB' : '';
+    row.innerHTML = '<span class="grow"><span>' + escH(m.name) + '</span>'
+      + '<span class="sub" style="display:block">' + escH(m.file + sz) + '</span></span>'
+      + (sel ? '<span>✓</span>' : '');
+    row.onclick = async () => {
+      await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: m.file})});
+      $('palsSheet').classList.add('hidden');
+      refreshStatus(); loadModels();
+      toast('Model: ' + m.name);
+    };
+    wrap.appendChild(row);
+  });
+  const foot = document.createElement('button');
+  foot.type = 'button'; foot.className = 'ghost'; foot.style.width = '100%';
+  foot.innerHTML = ICONS.download + ' Download more models <span class="chev">' + ICONS.chevR + '</span>';
+  foot.onclick = () => { $('palsSheet').classList.add('hidden'); navigateTo('/models'); };
+  wrap.appendChild(foot);
+}
+$('pickerTabPals') && ($('pickerTabPals').onclick = () => { pickerTab = 'pals'; renderPalsSheet(); });
+$('pickerTabModels') && ($('pickerTabModels').onclick = () => { pickerTab = 'models'; renderPalsSheet(); });
+function renderPalsPage() {
+  const wrap = $('palsPageList'); if (!wrap) return;
+  wrap.innerHTML = '';
+  wrap.appendChild(palRowEl(null, () => setActivePal(null)));
+  palsCache.forEach(pal => wrap.appendChild(palRowEl(pal, () => setActivePal(pal.id))));
+  if (!palsCache.length) {
+    const d = document.createElement('div'); d.className = 'side-empty';
+    d.textContent = 'No pals yet — create one below.';
+    wrap.appendChild(d);
+  }
+}
+function openPalsSheet(tab) { pickerTab = tab || 'pals'; renderPalsSheet(); $('palsSheet').classList.remove('hidden'); }
+$('palBtn') && ($('palBtn').onclick = () => openPalsSheet('pals'));
+$('palsSheetClose') && ($('palsSheetClose').onclick = () => $('palsSheet').classList.add('hidden'));
+$('palNewBtn') && ($('palNewBtn').onclick = () => { $('palsSheet').classList.add('hidden'); openEditPal(null); });
+$('palGoModels') && ($('palGoModels').onclick = () => { $('palsSheet').classList.add('hidden'); navigateTo('/models'); });
+$('palsNewPageBtn') && ($('palsNewPageBtn').onclick = () => openEditPal(null));
+$('sGoPals') && ($('sGoPals').onclick = () => navigateTo('/pals'));
+$('sGoGen') && ($('sGoGen').onclick = () => openGenSheet({mode: 'global'}));
 
-    /* ==================================================================
-       ARGON v2 UX helpers: toasts, search, shortcuts, engine status
-       ================================================================== */
-    const WELCOME_HTML = `
-      <div class="welcome-screen" id="welcomeScreen">
-        <div class="welcome-orb">✦</div>
-        <div class="welcome-title">What can I help with?</div>
-        <div class="welcome-sub">100% offline — no account, no cloud. Runs on local compute, a curated knowledge base and 44 code recipes until you install weights.</div>
-        <div class="welcome-badge" id="welcomeBadge">⚡ Local engine ready</div>
-        <div class="suggestion-grid">
-          <button class="suggestion-chip" data-icon="🧠" onclick="useSuggestion('Explain how mmap works in llama-server')">
-            <span><strong>Explain mmap</strong><span>How local model memory mapping works</span></span>
-          </button>
-          <button class="suggestion-chip" data-icon="🐍" onclick="useSuggestion('Write a Python script to scan a directory for large files')">
-            <span><strong>Write a Python script</strong><span>Scan a directory for large files</span></span>
-          </button>
-          <button class="suggestion-chip" data-icon="💾" onclick="useSuggestion('Remember that my favorite language is Python')">
-            <span><strong>Save to memory</strong><span>Store a personal fact in SSD ROM</span></span>
-          </button>
-          <button class="suggestion-chip" data-icon="🛡️" onclick="useSuggestion('What are common SQL injection vulnerabilities and how to fix them?')">
-            <span><strong>Security advice</strong><span>SQL injection patterns &amp; fixes</span></span>
-          </button>
-        </div>
-      </div>`;
-    function welcomeMarkup() { return WELCOME_HTML; }
-    function toast(message, kind = 'info', ms = 3200) {
-      const host = document.getElementById('toastHost');
-      if (!host) return;
-      const el = document.createElement('div');
-      el.className = `toast ${kind}`;
-      const icon = kind === 'ok' ? '✅' : kind === 'err' ? '⚠️' : 'ℹ️';
-      el.innerHTML = `<span class="ico">${icon}</span><span></span>`;
-      el.lastElementChild.textContent = message;
-      host.appendChild(el);
-      setTimeout(() => {
-        el.classList.add('leaving');
-        setTimeout(() => el.remove(), 220);
-      }, ms);
-    }
-    async function copyToClipboard(text, label = 'Copied to clipboard') {
-      try {
-        await navigator.clipboard.writeText(text);
-        toast(label, 'ok', 1600);
-      } catch (_) {
-        toast('Clipboard blocked by the browser', 'err');
-      }
-    }
-    function filterHistory(query) {
-      const q = String(query || '').trim().toLowerCase();
-      const list = document.getElementById('historyList');
-      if (!list) return;
-      const match = (item) => {
-        const title = (item.querySelector('.history-item-title')?.textContent || '').toLowerCase();
-        const hit = !q || title.includes(q);
-        item.style.display = hit ? '' : 'none';
-        return hit;
-      };
-      const visible = [...list.querySelectorAll('.history-item')].filter(match).length;
-      const archList = document.getElementById('archiveList');
-      let archVisible = 0;
-      if (archList) archVisible = [...archList.querySelectorAll('.history-item')].filter(match).length;
-      const block = document.getElementById('archiveBlock');
-      if (block) {
-        const hasArch = document.getElementById('archiveCount')?.textContent !== '0';
-        block.style.display = hasArch ? '' : 'none';
-      }
-      let empty = list.querySelector('.history-empty');
-      if (!visible && q) {
-        if (!empty) {
-          empty = document.createElement('div');
-          empty.className = 'history-empty';
-          list.appendChild(empty);
-        }
-        empty.textContent = `No chats match “${query}”.`;
-      } else if (empty) {
-        empty.remove();
-      }
-      if (q && archVisible && archList) toggleArchiveList(true);
-      keepRailInPlace();
-    }
-    function updateComposerMeta() {
-      const count = document.getElementById('charCount');
-      if (count) {
-        const n = promptInput.value.length;
-        count.textContent = n ? `${n}` : '0';
-        count.style.color = n > 4000 ? '#fca5a5' : '#6f8299';
-      }
-    }
-    function isNearBottom() {
-      const sc = document.getElementById('chatScroll');
-      if (!sc) return true;
-      return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
-    }
-    function updateScrollFab() {
-      const fab = document.getElementById('scrollFab');
-      if (!fab) return;
-      fab.classList.toggle('show', !isNearBottom());
-    }
-    function jumpToBottom() {
-      const sc = document.getElementById('chatScroll');
-      if (sc) sc.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' });
-    }
-    function openModelHelp() { openModels(); }
+/* ---------------- edit pal sheet ---------------- */
+let editingPalId = null, palDraft = null;
+function renderEpPrompts() {
+  const wrap = $('epPrompts'); wrap.innerHTML = '';
+  (palDraft.prompts || []).forEach((q, i) => {
+    const row = document.createElement('div'); row.className = 'ep-prompt-row';
+    const inp = document.createElement('input');
+    inp.className = 'text-input'; inp.value = q; inp.placeholder = 'Suggested prompt…' + (i + 1);
+    inp.oninput = () => { palDraft.prompts[i] = inp.value; };
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.className = 'ghost'; rm.innerHTML = ICONS.x; rm.title = 'Remove prompt';
+    rm.onclick = () => { palDraft.prompts.splice(i, 1); renderEpPrompts(); };
+    row.appendChild(inp); row.appendChild(rm); wrap.appendChild(row);
+  });
+}
+function renderEpColors() {
+  const wrap = $('epColors'); wrap.innerHTML = '';
+  PAL_COLORS.forEach(c => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'pal-swatch pal-dot-' + c + (palDraft.color === c ? ' sel' : '');
+    b.title = c; b.dataset.color = c;
+    b.onclick = () => { palDraft.color = c; renderEpColors(); };
+    wrap.appendChild(b);
+  });
+}
+function collectPalDraft() {
+  palDraft.name = $('epName').value.trim();
+  palDraft.system_prompt = $('epSystem').value;
+  palDraft.greeting = $('epGreeting').value;
+  palDraft.talents = {
+    html_preview: $('epTalHtml').checked, math: $('epTalMath').checked,
+    datetime: $('epTalDate').checked, web_search: $('epTalWeb').checked,
+    read_page: $('epTalRead').checked,
+  };
+  return palDraft;
+}
+function openEditPal(pal) {
+  editingPalId = pal ? pal.id : null;
+  palDraft = pal ? JSON.parse(JSON.stringify(pal))
+    : {name: '', system_prompt: '', greeting: '', prompts: [], color: 'grey',
+       talents: Object.assign({}, TALENT_FALLBACK), gen: null};
+  $('epTitle').textContent = pal ? 'Edit Pal' : 'New Pal';
+  $('epName').value = palDraft.name || '';
+  $('epSystem').value = palDraft.system_prompt || '';
+  $('epGreeting').value = palDraft.greeting || '';
+  $('epTalHtml').checked = !!palDraft.talents.html_preview;
+  $('epTalMath').checked = palDraft.talents.math !== false;
+  $('epTalDate').checked = palDraft.talents.datetime !== false;
+  $('epTalWeb').checked = palDraft.talents.web_search !== false;
+  $('epTalRead').checked = palDraft.talents.read_page !== false;
+  $('epDelete').classList.toggle('hidden', !pal);
+  $('epGenHint').textContent = palDraft.gen ? 'Custom generation settings' : 'Inherits global generation settings';
+  renderEpPrompts(); renderEpColors();
+  $('editPalSheet').classList.remove('hidden');
+}
+$('epAddPrompt') && ($('epAddPrompt').onclick = () => { palDraft.prompts.push(''); renderEpPrompts(); const ins = $('epPrompts').querySelectorAll('input'); if (ins.length) ins[ins.length - 1].focus(); });
+$('epClose') && ($('epClose').onclick = () => $('editPalSheet').classList.add('hidden'));
+$('epCancel') && ($('epCancel').onclick = () => $('editPalSheet').classList.add('hidden'));
+$('epSave') && ($('epSave').onclick = async () => {
+  const d = collectPalDraft();
+  if (!d.name) { toast('Pal needs a name'); return; }
+  try {
+    const url = editingPalId ? '/api/pals/' + editingPalId : '/api/pals';
+    const r = await (await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(d)})).json();
+    if (!r.pal) { toast('⚠ ' + (r.error || 'save failed')); return; }
+    $('editPalSheet').classList.add('hidden');
+    await loadPals();
+    toast('Pal saved ✓');
+  } catch (_) { toast('Could not save pal'); }
+});
+$('epDelete') && ($('epDelete').onclick = async () => {
+  if (!editingPalId || !(await uiConfirm('Delete this pal?', 'Delete pal', {danger: true}))) return;
+  try {
+    await fetch('/api/pals/' + editingPalId, {method: 'DELETE'});
+    if (activePalId === editingPalId) setActivePal(null);
+    $('editPalSheet').classList.add('hidden');
+    await loadPals();
+    toast('Pal deleted');
+  } catch (_) { toast('Could not delete pal'); }
+});
+$('epGenBtn') && ($('epGenBtn').onclick = () => {
+  collectPalDraft();
+  openGenSheet({mode: 'pal', name: palDraft.name || 'Pal', initial: palDraft.gen,
+    onSave: g => {
+      palDraft.gen = g;
+      $('epGenHint').textContent = g ? 'Custom generation settings' : 'Inherits global generation settings';
+    }});
+});
 
-    /* ---------------- models panel ---------------- */
+/* ---------------- generation settings sheet ---------------- */
+const GEN_FIELDS = [
+  {key: 'temperature', cap: 'TEMPERATURE', desc: 'Control creativity vs predictability. Higher values make responses more creative but less focused', min: 0, max: 2, step: 0.05},
+  {key: 'top_k', cap: 'TOP K', desc: 'Control creativity by limiting word choices to the K most likely options. Lower values make responses more focused', min: 0, max: 100, step: 1},
+  {key: 'top_p', cap: 'TOP P', desc: 'Balance creativity and coherence. Higher values (near 1.0) allow more creative but potentially less focused responses', min: 0, max: 1, step: 0.01},
+  {key: 'min_p', cap: 'MIN P', desc: 'The minimum probability for a token to be considered. Filter out unlikely words to reduce nonsensical or out-of-context responses', min: 0, max: 1, step: 0.01},
+  {key: 'xtc_threshold', cap: 'XTC THRESHOLD', desc: 'Set a minimum probability threshold for tokens to be removed via XTC sampler. (> 0.5 disables XTC)', min: 0, max: 1, step: 0.01},
+  {key: 'xtc_probability', cap: 'XTC PROBABILITY', desc: 'Set the chance for token removal via XTC sampler. 0 is disabled', min: 0, max: 1, step: 0.01},
+  {key: 'typical_p', cap: 'TYPICAL P', desc: 'Enable locally typical sampling with parameter p. 1.0 is disabled', min: 0, max: 1, step: 0.01},
+  {key: 'penalty_last_n', cap: 'PENALTY LAST N', desc: 'How far back to check for repetition. Larger values help prevent long-term repetition', min: 0, max: 512, step: 1},
+  {key: 'penalty_repeat', cap: 'PENALTY REPEAT', desc: 'Discourage word repetition. Higher values make responses use more diverse language', min: 0, max: 2, step: 0.05},
+  {key: 'penalty_freq', cap: 'PENALTY FREQ', desc: 'Penalize overused words. Higher values encourage using a broader vocabulary', min: -2, max: 2, step: 0.05},
+  {key: 'penalty_present', cap: 'PENALTY PRESENT', desc: 'Reduce repetition of themes and ideas. Higher values encourage more diverse content', min: -2, max: 2, step: 0.05},
+];
+let genCtx = null, genPalCtx = null, genCleared = false;
+function buildGenFields() {
+  const wrap = $('genFields'); if (!wrap || wrap.childNodes.length) return;
+  GEN_FIELDS.forEach(f => {
+    const cap = document.createElement('div'); cap.className = 'gen-cap'; cap.textContent = f.cap;
+    const desc = document.createElement('div'); desc.className = 'muted'; desc.textContent = f.desc;
+    const row = document.createElement('div'); row.className = 'gen-slider-row';
+    const range = document.createElement('input');
+    range.type = 'range'; range.min = f.min; range.max = f.max; range.step = f.step; range.id = 'gf_' + f.key;
+    const num = document.createElement('input');
+    num.className = 'text-input gen-num'; num.id = 'gn_' + f.key; num.setAttribute('inputmode', 'decimal');
+    range.oninput = () => { num.value = range.value; genCleared = false; };
+    num.onchange = () => {
+      let v = parseFloat(num.value);
+      if (isNaN(v)) v = parseFloat(range.value) || 0;
+      v = Math.max(f.min, Math.min(f.max, v));
+      range.value = v; num.value = v; genCleared = false;
+    };
+    row.appendChild(range); row.appendChild(num);
+    wrap.appendChild(cap); wrap.appendChild(desc); wrap.appendChild(row);
+  });
+}
+function fillGenSheet(g) {
+  buildGenFields();
+  const custom = (g.n_predict || 0) > 0;
+  $('genNpUnlim').classList.toggle('seg-on', !custom);
+  $('genNpCustom').classList.toggle('seg-on', custom);
+  $('genNpNumWrap').classList.toggle('hidden', !custom);
+  if (custom) $('genNpNum').value = g.n_predict;
+  $('genThink').checked = g.include_thinking !== false;
+  GEN_FIELDS.forEach(f => {
+    const r = $('gf_' + f.key), n = $('gn_' + f.key);
+    if (r && n) { r.value = g[f.key]; n.value = g[f.key]; }
+  });
+  document.querySelectorAll('#genMiroSeg button').forEach(b =>
+    b.classList.toggle('seg-on', parseInt(b.dataset.v, 10) === (g.mirostat || 0)));
+  $('genSeed').value = g.seed != null ? g.seed : -1;
+  $('genJinja').checked = !!g.jinja;
+}
+function readGenSheet() {
+  const g = {n_predict: 0, include_thinking: $('genThink').checked, seed: -1, mirostat: 0, jinja: $('genJinja').checked};
+  if ($('genNpCustom').classList.contains('seg-on')) {
+    const v = parseInt($('genNpNum').value, 10);
+    g.n_predict = isNaN(v) ? 256 : Math.max(1, Math.min(8192, v));
+  }
+  GEN_FIELDS.forEach(f => {
+    const n = $('gn_' + f.key);
+    let v = n ? parseFloat(n.value) : NaN;
+    if (isNaN(v)) v = GEN_FALLBACK[f.key];
+    g[f.key] = f.step >= 1 ? Math.round(v) : v;
+  });
+  const segOn = document.querySelector('#genMiroSeg button.seg-on');
+  g.mirostat = segOn ? parseInt(segOn.dataset.v, 10) : 0;
+  const seed = parseInt($('genSeed').value, 10);
+  g.seed = isNaN(seed) ? -1 : seed;
+  return g;
+}
+async function saveGlobalGen(g) {
+  const r = await saveServerSettings({gen: g});
+  if (r && r.settings && r.settings.gen) globalGen = Object.assign({}, GEN_FALLBACK, r.settings.gen);
+  return r;
+}
+function openGenSheet(ctx) {
+  genCtx = ctx; genCleared = false;
+  $('genResetMenu').classList.add('hidden');
+  if (ctx.mode === 'pal') {
+    genPalCtx = ctx;
+    $('genTitle').textContent = 'Generation Settings - ' + ctx.name;
+    const inherited = !ctx.initial;
+    $('genBanner').classList.toggle('hidden', !inherited);
+    if (inherited) $('genBannerText').textContent = 'Inherited settings for ' + ctx.name;
+    $('genResetClear').classList.remove('hidden');
+    fillGenSheet(ctx.initial ? Object.assign({}, globalGen, ctx.initial) : Object.assign({}, globalGen));
+  } else {
+    $('genTitle').textContent = 'Generation Settings';
+    $('genBanner').classList.add('hidden');
+    $('genResetClear').classList.add('hidden');
+    fillGenSheet(Object.assign({}, globalGen));
+  }
+  $('genSheet').classList.remove('hidden');
+}
+$('genBanner') && ($('genBanner').onclick = () => {
+  openGenSheet({mode: 'global', fromBanner: true,
+    onSave: async g => { await saveGlobalGen(g); toast('Global generation settings saved'); if (genPalCtx) openGenSheet(genPalCtx); }});
+});
+$('genNpUnlim') && ($('genNpUnlim').onclick = () => { $('genNpUnlim').classList.add('seg-on'); $('genNpCustom').classList.remove('seg-on'); $('genNpNumWrap').classList.add('hidden'); genCleared = false; });
+$('genNpCustom') && ($('genNpCustom').onclick = () => { $('genNpCustom').classList.add('seg-on'); $('genNpUnlim').classList.remove('seg-on'); $('genNpNumWrap').classList.remove('hidden'); if (!$('genNpNum').value) $('genNpNum').value = 256; genCleared = false; });
+document.querySelectorAll('#genMiroSeg button').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#genMiroSeg button').forEach(x => x.classList.remove('seg-on'));
+    b.classList.add('seg-on'); genCleared = false;
+  };
+});
+$('genResetBtn') && ($('genResetBtn').onclick = () => $('genResetMenu').classList.toggle('hidden'));
+document.querySelectorAll('#genResetMenu button').forEach(b => {
+  b.onclick = () => {
+    $('genResetMenu').classList.add('hidden');
+    if (b.dataset.act === 'global') { fillGenSheet(Object.assign({}, globalGen)); genCleared = false; }
+    else if (b.dataset.act === 'system') { fillGenSheet(Object.assign({}, systemGen)); genCleared = false; }
+    else if (b.dataset.act === 'clear') { fillGenSheet(Object.assign({}, globalGen)); genCleared = true; }
+  };
+});
+$('genClose') && ($('genClose').onclick = () => $('genSheet').classList.add('hidden'));
+$('genSave') && ($('genSave').onclick = async () => {
+  const g = readGenSheet();
+  const ctx = genCtx || {mode: 'global'};
+  $('genSheet').classList.add('hidden');
+  if (ctx.mode === 'pal') {
+    if (ctx.onSave) await ctx.onSave(genCleared ? null : g);
+  } else if (ctx.onSave) {
+    await ctx.onSave(g);
+  } else {
+    await saveGlobalGen(g);
+    toast('Global generation settings saved');
+  }
+});
+['palsSheet', 'editPalSheet', 'genSheet', 'legalSheet', 'modelInfoSheet'].forEach(id => {
+  const el = $(id);
+  if (el) el.addEventListener('click', e => { if (e.target === el) el.classList.add('hidden'); });
+});
+loadPals();
 
-    function openModels(opts) {
-      const modal = document.getElementById('modelsModal');
-      if (!modal) return;
-      modal.classList.add('open');
-      refreshModels();
-      if (modelsPoll) clearInterval(modelsPoll);
-      modelsPoll = setInterval(refreshModels, 2500);
-      if (!(opts && opts.silent)) {
-        pushRoute('/models');
-        setDocTitle('Models');
-      }
+/* ---------------- PocketPal chat header & composer ---------------- */
+function downloadJSON(obj, filename) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], {type: 'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+async function exportAllChats() {
+  try {
+    const list = await (await fetch('/api/chats')).json();
+    const chats = [];
+    for (const c of (list.chats || [])) {
+      try { chats.push(await (await fetch('/api/chats/' + c.id)).json()); } catch (_) {}
     }
-
-    function closeModels(opts) {
-      const modal = document.getElementById('modelsModal');
-      if (modal) modal.classList.remove('open');
-      if (modelsPoll) { clearInterval(modelsPoll); modelsPoll = null; }
-      if (!(opts && opts.silent)) {
-        pushRoute(TAB_URL[currentTabName()] || '/chat');
-        setDocTitle(NAV_TITLE[currentTabName()] || '');
-      }
-    }
-
-    async function refreshModels() {
-      const list = document.getElementById('modelsList');
-      if (!list) return;
-      try {
-        const res = await fetch('/api/models/download/status');
-        const data = await readJsonSafe(res);
-        const models = data.models || {};
-        const names = Object.keys(models);
-        if (!names.length) {
-          list.innerHTML = '<div class="models-empty">The server returned no model catalog entries.</div>';
-          return;
-        }
-        const running = Boolean(data.running);
-        list.innerHTML = names.map(name => {
-          const st = models[name] || {};
-          const status = st.status || 'missing';
-          const pct = st.total_mb > 0 ? Math.min(100, Math.round((st.downloaded_mb / st.total_mb) * 100)) : 0;
-          const cls = status === 'ready' ? 'ready' : (status === 'downloading' || status === 'resolving') ? 'downloading' : 'missing';
-          const label = status === 'ready' ? '✅ installed'
-            : status === 'downloading' ? `⬇ downloading ${pct}%`
-            : status === 'resolving' ? '⚙ resolving…' : 'not installed';
-          const size = st.total_mb ? `${(st.total_mb / 1024).toFixed(2)} GB` : 'size unknown';
-          const busy = running || status === 'downloading' || status === 'resolving';
-          return `
-            <div class="model-row">
-              <div style="min-width:0;">
-                <div class="m-name">${name}</div>
-                <div class="m-meta">${size}${st.error ? ' · ⚠️ ' + st.error : ''}</div>
-              </div>
-              <div class="m-state">
-                <span class="state-pill ${cls}">${label}</span>
-                <button onclick="downloadModel('${name}', this)" ${status === 'ready' || busy ? 'disabled' : ''}>
-                  ${status === 'ready' ? 'installed' : '⬇ Download'}
-                </button>
-              </div>
-            </div>`;
-        }).join('');
-        const foot = document.getElementById('modelsFootNote');
-        if (foot && running) {
-          foot.textContent = 'Download in progress — this panel refreshes every couple of seconds.';
-        }
-      } catch (err) {
-        list.innerHTML = `<div class="models-empty">Could not read the model catalog (${err.message || 'network error'}).</div>`;
-      }
-    }
-
-    async function downloadModel(name, btn) {
-      if (btn) { btn.disabled = true; btn.textContent = 'starting…'; }
-      try {
-        const res = await fetch('/api/models/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: name })
-        });
-        const data = await readJsonSafe(res);
-        if (res.ok) {
-          toast(`Download started for ${name}`, 'ok');
-        } else {
-          toast(data.error || 'Download could not start', 'err');
-        }
-      } catch (err) {
-        toast(`Download failed: ${err.message}`, 'err');
-      }
-      refreshModels();
-    }
-
-    function downloadRecommendedModels() {
-      const wanted = ['gemma-3-1b-it-Q4_K_M.gguf', 'qwen2.5-coder-7b-instruct-q4_k_m.gguf'];
-      fetch('/api/models/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ models: wanted })
-      })
-        .then(r => r.json())
-        .then(() => { toast('Downloading the ~5.5 GB starter set', 'ok'); refreshModels(); })
-        .catch(err => toast(`Could not start download: ${err.message}`, 'err'));
-    }
-    function closeSidebarOnMobile() {
-      if (window.innerWidth > 820) return;
-      const sb = document.getElementById('sidebar');
-      const overlay = document.getElementById('sidebarOverlay');
-      const openBtn = document.getElementById('openSidebarBtn');
-      if (sb) sb.classList.add('collapsed');
-      if (overlay) overlay.classList.remove('show');
-      if (openBtn) openBtn.style.display = 'flex';
-    }
-    function applyEngineStatus(data) {
-      const demo = data.demo_brain || {};
-      const models = data.models || {};
-      const chip = document.getElementById('demoChip');
-      const banner = document.getElementById('demoBanner');
-      const badge = document.getElementById('welcomeBadge');
-      const engineState = document.getElementById('engineState');
-      const engineDetail = document.getElementById('engineDetail');
-      const composerStatus = document.getElementById('composerStatus');
-      const demoActive = Boolean(demo.active);
-      if (chip) chip.style.display = demoActive ? 'inline-flex' : 'none';
-      if (banner) banner.style.display = demoActive ? 'flex' : 'none';
-      if (badge) {
-        badge.textContent = demoActive
-          ? '🧪 Demo Brain — local computation + knowledge base, no model weights'
-          : `⚡ ${models.count || 0} local brain(s) ready`;
-      }
-      if (engineState) {
-        engineState.textContent = demoActive ? '🧪 Demo (simulated)' : '🟢 Local GGUF';
-        engineState.style.color = demoActive ? '#fcd34d' : '#34d399';
-      }
-      if (engineDetail) {
-        engineDetail.textContent = demoActive
-          ? `No GGUF in models/ · answers in ${demo.latency_ms ? demo.latency_ms.toFixed(1) + ' ms' : '~1 ms'} · install one for real reasoning`
-          : `${models.count || 0} model(s) installed in models/`;
-      }
-      if (composerStatus) {
-        composerStatus.textContent = demoActive
-          ? 'Demo Brain · template + retrieval · 100% offline'
-          : '100% offline · local SSD ROM';
-      }
-      const dot = document.getElementById('engineDot');
-      if (dot) dot.classList.toggle('demo', demoActive);
-      renderSandboxQuickCmds(data.platform || '');
-    }
-
-    function initUiExtras() {
-      /* auto-grow + counter */
-      const ta = document.getElementById('promptInput');
-      if (ta) {
-        const grow = () => {
-          ta.style.height = 'auto';
-          ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
-          updateComposerMeta();
-        };
-        ta.addEventListener('input', grow);
-        grow();
-      }
-      /* send button doubles as stop while streaming */
-      const sendBtn = document.getElementById('sendBtn');
-      if (sendBtn) {
-        sendBtn.addEventListener('click', (ev) => {
-          if (sendBtn.dataset.mode === 'stop') {
-            ev.preventDefault();
-            stopStreaming();
-          }
-        });
-      }
-      /* sandbox shortcuts */
-      const sbEditor = document.getElementById('sandboxEditor');
-      if (sbEditor) {
-        sbEditor.addEventListener('keydown', (e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-            e.preventDefault();
-            runSandbox();
-          } else if (e.key === 'Tab') {
-            e.preventDefault();
-            const start = sbEditor.selectionStart, end = sbEditor.selectionEnd;
-            sbEditor.value = sbEditor.value.slice(0, start) + '    ' + sbEditor.value.slice(end);
-            sbEditor.selectionStart = sbEditor.selectionEnd = start + 4;
-            sandboxUpdateLineNums();
-          }
-        });
-      }
-      /* footer share button on the last answer */
-      /* scroll-to-bottom fab */
-      const sc = document.getElementById('chatScroll');
-      if (sc) sc.addEventListener('scroll', updateScrollFab, { passive: true });
-      /* keyboard shortcuts */
-      document.addEventListener('keydown', (e) => {
-        const meta = e.ctrlKey || e.metaKey;
-        if (meta && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          focusNoJump(promptInput);
-          promptInput.select();
-        } else if (meta && e.key.toLowerCase() === 'b') {
-          e.preventDefault();
-          toggleSidebar();
-        } else if (meta && e.shiftKey && e.key.toLowerCase() === 'o') {
-          e.preventDefault();
-          newChat();
-        } else if (e.key === 'Escape' && isSending) {
-          stopStreaming();
-        } else if (meta && e.shiftKey && e.key.toLowerCase() === 'c' && lastUserPrompt) {
-          e.preventDefault();
-          copyToClipboard(lastUserPrompt, 'Prompt copied');
-        }
-      });
-      /* mobile drawer overlay */
-      if (window.innerWidth <= 820) {
-        const sb = document.getElementById('sidebar');
-        if (sb && !sb.classList.contains('collapsed')) {
-          document.getElementById('sidebarOverlay')?.classList.add('show');
-        }
-      }
-      updateComposerMeta();
-    }
-    /* ---------- one rail for every device ----------
-       Phone (<=820px): the rail is a drawer that starts closed and is opened by ☰.
-       Tablet / laptop / desktop: it is a permanent panel. Crossing the breakpoint (rotate,
-       resize, fold/unfold, split-screen) must never leave the desktop `width:0` state on a
-       phone — that is what used to eat taps — nor a dark overlay stuck over the page. */
-    function syncLayoutMode() {
-      const phone = window.innerWidth <= 820;
-      if (phone === layoutPhone) return;
-      layoutPhone = phone;
-      const sb = document.getElementById('sidebar');
-      const overlay = document.getElementById('sidebarOverlay');
-      const openBtn = document.getElementById('openSidebarBtn');
-      if (sb) {
-        sb.classList.toggle('collapsed', phone);   // phone: closed drawer, desktop: open panel
-        sb.style.removeProperty('margin-left');
-      }
-      if (overlay) overlay.classList.remove('show');
-      document.body.classList.remove('sidebar-open');
-      if (openBtn) openBtn.style.display = phone ? 'flex' : 'none';
-      if (typeof updateScrollFab === 'function') updateScrollFab();
-      try { localStorage.setItem('argon_layout', phone ? 'phone' : 'desktop'); } catch (e) {}
-    }
-    window.addEventListener('resize', () => {
-      syncLayoutMode();
-      const overlay = document.getElementById('sidebarOverlay');
-      if (window.innerWidth > 820 && overlay) overlay.classList.remove('show');
-      updateScrollFab();
+    downloadJSON({exported_at: new Date().toISOString(), chats}, 'saathi-chats-export.json');
+    toast('Chats exported ✓');
+  } catch (_) { toast('Export failed'); }
+}
+function currentChatEntry() { return chatsCache.find(c => c.id === currentChatId) || null; }
+let modelNameByFile = {};
+async function fillModelNames() {
+  try {
+    const d = await (await fetch('/api/models')).json();
+    (d.models || []).forEach(m => { modelNameByFile[m.file] = m.name; });
+    refreshStatus();
+  } catch (_) {}
+}
+fillModelNames();
+function paintSendBtn() { if (!sending) sendBtn.innerHTML = input.value.trim() ? ICONS.send : ICONS.arrowUp; }
+function openChatHeaderMenu(anchor) {
+  const m = $('chatMenu'); if (!m || !anchor) return;
+  const place = () => {
+    m.classList.remove('hidden');
+    const rect = anchor.getBoundingClientRect();
+    const mw = m.offsetWidth, mh = m.offsetHeight;
+    let left = Math.max(8, Math.min(rect.right - mw, innerWidth - mw - 8));
+    let top = rect.bottom + 6;
+    if (top + mh > innerHeight - 8) top = Math.max(8, rect.top - mh - 6);
+    m.style.left = left + 'px'; m.style.top = top + 'px';
+  };
+  const item = (label, fn, danger) => {
+    const b = document.createElement('button'); b.type = 'button'; b.innerHTML = label;
+    if (danger) b.className = 'danger';
+    b.onclick = ev => { ev.stopPropagation(); fn(); };
+    m.appendChild(b);
+    return b;
+  };
+  const sep = () => { const d = document.createElement('div'); d.className = 'mf-sep'; m.appendChild(d); };
+  const showMain = () => {
+    m.innerHTML = '';
+    item(ICONS.gear + 'Generation settings', async () => {
+      closeChatMenu();
+      const pal = activePal();
+      if (pal) {
+        openGenSheet({mode: 'pal', name: pal.name, initial: pal.gen,
+          onSave: async g => {
+            await fetch('/api/pals/' + pal.id, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({gen: g})});
+            await loadPals();
+            toast('Generation settings saved for ' + pal.name);
+          }});
+      } else openGenSheet({mode: 'global'});
     });
-    window.addEventListener('orientationchange', () => setTimeout(syncLayoutMode, 120));
-    syncLayoutMode();
+    item(ICONS.box + 'Model <span class="chev">' + ICONS.chevR + '</span>', showModelsSub);
+    sep();
+    item(ICONS.copy + 'Duplicate chat history', async () => {
+      if (!currentChatId) { toast('No chat yet — send a message first'); closeChatMenu(); return; }
+      const r = await (await fetch('/api/chats/' + currentChatId + '/duplicate', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})).json();
+      closeChatMenu();
+      if (r.chat && r.chat.id) { await loadHistoryList(); navigateTo('/chat/' + r.chat.id); toast('Chat duplicated'); }
+      else toast('Duplicate failed: ' + (r.error || 'unknown error'));
+    });
+    item(ICONS.pencil + 'Rename', async () => {
+      closeChatMenu();
+      const entry = currentChatEntry();
+      if (!currentChatId || !entry) { toast('No chat yet — send a message first'); return; }
+      const t = await uiPrompt('Rename chat', entry.title || '');
+      if (t == null) return;
+      const title = t.trim();
+      if (!title) return;
+      const r = await (await fetch('/api/chats/' + currentChatId + '/meta', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title})})).json();
+      if (r.chat) { Object.assign(entry, r.chat); renderHistory(); toast('Renamed ✓'); }
+    });
+    item(ICONS.trash + 'Delete', async () => {
+      closeChatMenu();
+      if (!currentChatId) { toast('No chat yet'); return; }
+      if (!(await uiConfirm('Delete this chat?', 'Delete chat', {danger: true}))) return;
+      await fetch('/api/chats/' + currentChatId, {method: 'DELETE'});
+      await loadHistoryList();
+      newChat();
+      toast('Chat deleted');
+    }, true);
+    item(ICONS.upload + 'Export/Import <span class="chev">' + ICONS.chevR + '</span>', showExportSub);
+    place();
+  };
+  const showModelsSub = async () => {
+    m.innerHTML = '';
+    item(ICONS.chevL + 'Back', showMain);
+    sep();
+    let data = null, st = null;
+    try { data = await (await fetch('/api/models')).json(); } catch (_) {}
+    try { st = await (await fetch('/api/status')).json(); } catch (_) {}
+    const installed = ((data && data.models) || []).filter(x => x.installed);
+    if (!installed.length) item('No models downloaded', () => { closeChatMenu(); navigateTo('/models'); });
+    installed.forEach(x => {
+      const sel = st && (st.selected === x.file || st.model_loaded === x.file);
+      item((sel ? '✓ ' : '') + x.name, async () => {
+        await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file: x.file})});
+        closeChatMenu();
+        refreshStatus(); loadModels();
+        toast('Model: ' + x.name);
+      });
+    });
+    sep();
+    item('Open Models page <span class="chev">' + ICONS.chevR + '</span>', () => { closeChatMenu(); navigateTo('/models'); });
+    place();
+  };
+  const showExportSub = () => {
+    m.innerHTML = '';
+    item(ICONS.chevL + 'Back', showMain);
+    sep();
+    item('Export this chat', async () => {
+      if (!currentChatId) { toast('No chat yet — send a message first'); closeChatMenu(); return; }
+      let chat = null;
+      try { chat = await (await fetch('/api/chats/' + currentChatId)).json(); } catch (_) {}
+      closeChatMenu();
+      if (!chat) { toast('Could not load chat'); return; }
+      const name = ((chat.title || 'saathi-chat').replace(/[^\w\- ]+/g, '').trim() || 'saathi-chat') + '.json';
+      downloadJSON(chat, name);
+      toast('Chat exported ✓');
+    });
+    item('Export all chats', async () => { closeChatMenu(); await exportAllChats(); });
+    item('Import chats…', () => { closeChatMenu(); const f = $('importFileInput'); if (f) f.click(); });
+    place();
+  };
+  showMain();
+}
+$('chatHeadMenuBtn') && ($('chatHeadMenuBtn').onclick = ev => {
+  ev.stopPropagation();
+  const m = $('chatMenu');
+  if (m && !m.classList.contains('hidden')) closeChatMenu();
+  else openChatHeaderMenu($('chatHeadMenuBtn'));
+});
+$('headerNewBtn') && ($('headerNewBtn').onclick = () => newChat());
+$('importFileInput') && ($('importFileInput').onchange = async ev => {
+  const f = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!f) return;
+  try {
+    const parsed = JSON.parse(await f.text());
+    const payload = (parsed && parsed.chats) ? parsed
+      : (parsed && parsed.messages) ? {chats: [parsed]} : parsed;
+    const r = await (await fetch('/api/chats/import', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)})).json();
+    if (r.imported) { await loadHistoryList(); toast('Imported ' + r.imported + ' chat(s) ✓'); }
+    else toast('Import failed: ' + (r.error || 'unknown error'));
+  } catch (_) { toast('That file is not a Saathi Pal chat export'); }
+});
+$('thinkBtn') && ($('thinkBtn').onclick = () => {
+  thinkOn = !thinkOn;
+  try { localStorage.setItem('saathi_think', thinkOn ? '1' : '0'); } catch (_) {}
+  paintThinkBtn();
+  toast(thinkOn ? 'Think on — reasoning included' : 'Think off — reasoning stripped');
+});
+paintThinkBtn();
+$('attachBtn') && ($('attachBtn').onclick = () => openPalsSheet('models'));
+function syncVoiceBtn() {
+  const cb = $('sHandsFree'), b = $('voiceBtn');
+  if (cb && b) b.classList.toggle('on', cb.checked);
+}
+$('voiceBtn') && ($('voiceBtn').onclick = () => {
+  const cb = $('sHandsFree');
+  if (!cb) return;
+  cb.checked = !cb.checked;
+  if (cb.onchange) cb.onchange();
+  syncVoiceBtn();
+  toast(cb.checked ? 'Hands-free voice on' : 'Hands-free voice off');
+});
+const hfSettingsBox = $('sHandsFree');
+if (hfSettingsBox) hfSettingsBox.addEventListener('change', syncVoiceBtn);
+syncVoiceBtn();
 
-  </script>
+/* ---------------- app info legal sheets ---------------- */
+const LEGAL_TEXTS = {
+  privacy: {title: 'Privacy Policy', body:
+    'Saathi Pal runs entirely on this device. There are no accounts, no analytics and no cloud servers.\n\n'
+    + 'Your chats, pals, memories and settings are stored only in the local database and browser storage on this device.\n\n'
+    + 'Things that contact the internet — only when you use them:\n'
+    + '• Downloading a model from Hugging Face\n'
+    + '• Web search / read-page talents, which open or fetch the page you asked for\n\n'
+    + 'Your Hugging Face token (optional, for gated models) never leaves this device except to Hugging Face itself when you download.'},
+  terms: {title: 'Terms of Service', body:
+    'Saathi Pal is provided for personal use, as-is, without warranty of any kind.\n\n'
+    + 'Model weights are downloaded under their own licenses (for example Apache-2.0, the Gemma Terms, or Liquid\'s license — see each model\'s Hugging Face card). Please follow those terms.\n\n'
+    + 'AI outputs can be wrong. You are responsible for anything you do with them.'},
+  notices: {title: 'Open-source notices', body:
+    'Built on open-source work:\n'
+    + '• llama.cpp (llama-server) — MIT License\n'
+    + '• Python standard library only (server)\n'
+    + '• Offline knowledge pack adapted from the Buddy project (github.com/loginsilent1/buddy)\n'
+    + '• Model weights under their own licenses — see each model\'s Hugging Face card\n\n'
+    + 'Everything runs locally on your device; no data leaves it unless you use a web feature.'},
+};
+function openLegal(kind) {
+  const t = LEGAL_TEXTS[kind]; if (!t) return;
+  $('legalTitle').textContent = t.title;
+  $('legalBody').textContent = t.body;
+  $('legalSheet').classList.remove('hidden');
+}
+$('infoPrivacy') && ($('infoPrivacy').onclick = () => openLegal('privacy'));
+$('infoTerms') && ($('infoTerms').onclick = () => openLegal('terms'));
+$('infoNotices') && ($('infoNotices').onclick = () => openLegal('notices'));
+$('legalClose') && ($('legalClose').onclick = () => $('legalSheet').classList.add('hidden'));
+
+/* ---------------- floating dialogs (replace alert/confirm/prompt) ---------------- */
+let uiDialogResolve = null, uiDialogMode = 'confirm';
+function uiDialogOpen(opts) {
+  if (uiDialogResolve) { const r = uiDialogResolve; uiDialogResolve = null; r(false); }
+  return new Promise(resolve => {
+    uiDialogResolve = resolve;
+    uiDialogMode = opts.input ? 'prompt' : (opts.okOnly ? 'alert' : 'confirm');
+    $('uiDialogTitle').textContent = opts.title || 'Saathi Pal';
+    $('uiDialogMsg').textContent = opts.message || '';
+    const inp = $('uiDialogInput');
+    inp.classList.toggle('hidden', !opts.input);
+    inp.value = opts.initial || '';
+    inp.maxLength = 120;
+    const yes = $('uiDialogYes'), no = $('uiDialogNo');
+    yes.textContent = opts.yesLabel || 'Yes';
+    no.textContent = opts.noLabel || 'No';
+    no.classList.toggle('hidden', !!opts.okOnly);
+    yes.classList.toggle('danger', !!opts.danger);
+    $('uiDialog').classList.remove('hidden');
+    setTimeout(() => { if (opts.input) { inp.focus(); inp.select(); } else if (!opts.okOnly) no.focus(); else yes.focus(); }, 40);
+  });
+}
+function uiDialogClose(result) {
+  const mode = uiDialogMode;
+  const value = $('uiDialogInput') ? $('uiDialogInput').value : '';
+  $('uiDialog').classList.add('hidden');
+  const r = uiDialogResolve; uiDialogResolve = null;
+  if (!r) return;
+  if (mode === 'prompt') r(result ? value : null);
+  else if (mode === 'alert') r(undefined);
+  else r(!!result);
+}
+function uiConfirm(message, title, opts) {
+  return uiDialogOpen({title: title || 'Are you sure?', message, danger: !!(opts && opts.danger)});
+}
+function uiAlert(message, title) {
+  return uiDialogOpen({title: title || 'Saathi Pal', message, okOnly: true, yesLabel: 'OK'});
+}
+function uiPrompt(title, initial) {
+  return uiDialogOpen({title: title || 'Saathi Pal', message: '', input: true, initial: initial || '', yesLabel: 'Save', noLabel: 'Cancel'});
+}
+$('uiDialogYes') && ($('uiDialogYes').onclick = () => uiDialogClose(true));
+$('uiDialogNo') && ($('uiDialogNo').onclick = () => uiDialogClose(false));
+$('uiDialog') && $('uiDialog').addEventListener('click', e => { if (e.target === $('uiDialog')) uiDialogClose(false); });
+document.addEventListener('keydown', e => {
+  if (!$('uiDialog') || $('uiDialog').classList.contains('hidden')) return;
+  if (e.key === 'Escape') { e.preventDefault(); uiDialogClose(false); }
+  else if (e.key === 'Enter' && e.target === $('uiDialogInput')) { e.preventDefault(); uiDialogClose(true); }
+});
+
+/* ---------------- Saathi Pal Plus ---------------- */
+let plusAmount = null;
+async function refreshPlus() {
+  const hfSub = $('plusHandsSub');
+  if (hfSub) {
+    const on = storeGet('saathi_handsfree', '0') === '1';
+    hfSub.textContent = on ? 'On — replies are spoken aloud' : 'Off — turn on in Settings or tap the voice button in chat';
+  }
+  try {
+    const s = await (await fetch('/api/status')).json();
+    const apiSub = $('plusApiSub');
+    if (apiSub && s && s.settings) {
+      apiSub.textContent = s.settings.serve_api ? 'On — serving /v1/chat/completions' : 'Off — turn on in Settings';
+    }
+  } catch (_) {}
+}
+document.querySelectorAll('#plusAmounts .plus-amt').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#plusAmounts .plus-amt').forEach(x => x.classList.remove('sel'));
+    b.classList.add('sel');
+    plusAmount = b.dataset.amt;
+    const cta = $('plusCta');
+    cta.disabled = false;
+    cta.classList.add('ready');
+    cta.textContent = 'Get Plus · ' + plusAmount;
+  };
+});
+$('plusCta') && ($('plusCta').onclick = async () => {
+  if (!plusAmount) return;
+  const ok = await uiDialogOpen({
+    title: 'Saathi Pal Plus',
+    message: 'Saathi Pal is free and open source — Hands-free voice and the Local API server are already unlocked in your app, no payment needed.\n\nIf you enjoy it, supporting the project on GitHub is the best way to keep it free.',
+    yesLabel: 'Star on GitHub', noLabel: 'Close',
+  });
+  if (ok) window.open('https://github.com/loginsilent1/argon-omega', '_blank');
+});
+$('plusRestore') && ($('plusRestore').onclick = () => uiAlert(
+  'Nothing to restore — every Saathi Pal feature is already unlocked. Hands-free voice and the Local API server are included free.', 'Saathi Pal Plus'));
+$('plusClose') && ($('plusClose').onclick = () => navigateTo('/chat'));
+$('plusRowVoice') && ($('plusRowVoice').onclick = () => navigateTo('/settings'));
+$('plusRowApi') && ($('plusRowApi').onclick = () => navigateTo('/settings'));
+
+/* ---------------- app info & benchmark ---------------- */
+$('infoVer') && ($('infoVer').onclick = () => {
+  const t = 'Saathi Pal v1.0.0 (lite)';
+  if (navigator.clipboard) navigator.clipboard.writeText(t).then(toast('Copied version'));
+  else toast(t);
+});
+$('infoTour') && ($('infoTour').onclick = () => newChat());
+$('sGoInfo') && ($('sGoInfo').onclick = () => navigateTo('/info'));
+$('sGoBenchmark') && ($('sGoBenchmark').onclick = () => navigateTo('/benchmark'));
+
+const BENCH_PROMPT = 'Write a short paragraph about the Himalayas.';
+function escH(t) {
+  return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function benchFmt(ms) {
+  if (!ms) return '–';
+  const s = Math.round(ms) / 1000;
+  if (s < 60) return s.toFixed(1) + 's';
+  return Math.floor(s / 60) + 'm ' + Math.floor(s % 60) + 's';
+}
+/* ---------------- benchmark (PocketPal-style) ---------------- */
+let benchRamTotalMb = null, benchModelSizes = {};
+function benchReadList() {
+  try { return JSON.parse(localStorage.getItem('saathi_bench') || '[]'); } catch (_) { return []; }
+}
+function benchSaveList(list) {
+  try { localStorage.setItem('saathi_bench', JSON.stringify(list.slice(0, 10))); } catch (_) {}
+}
+function paintBenchResults() {
+  const wrap = $('bResults'); if (!wrap) return;
+  const list = benchReadList();
+  wrap.innerHTML = '';
+  if (!list.length) { wrap.innerHTML = '<div class="side-empty">No results yet.</div>'; return; }
+  list.forEach((r, idx) => {
+    const card = document.createElement('div'); card.className = 'bench-card';
+    const head = document.createElement('div'); head.className = 'bench-head';
+    const title = document.createElement('b'); title.textContent = r.system || 'Model';
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'mc-ico danger'; del.innerHTML = ICONS.trash; del.title = 'Delete result';
+    del.onclick = () => {
+      const l = benchReadList();
+      l.splice(idx, 1);
+      benchSaveList(l);
+      paintBenchResults();
+    };
+    head.appendChild(title); head.appendChild(del);
+    card.appendChild(head);
+    const sub = document.createElement('div'); sub.className = 'muted';
+    const subParts = [];
+    if (r.sizeMb) subParts.push(fmtSizeMb(r.sizeMb));
+    if (r.model) subParts.push(r.model);
+    if (!r.loaded) subParts.push('⚠ instant mode (no model)');
+    sub.textContent = subParts.join(' • ');
+    card.appendChild(sub);
+    const sec1 = document.createElement('div'); sec1.className = 'bench-sec';
+    const s1t = document.createElement('div'); s1t.className = 'bsec-title'; s1t.textContent = 'Benchmark Config';
+    const s1v = document.createElement('div');
+    s1v.textContent = 'PP: ' + (r.ppTokens || 512) + ' • TG: ' + (r.tgTokens || 128) + ' • PL: 1 • Rep: ' + (r.reps || 1);
+    sec1.appendChild(s1t); sec1.appendChild(s1v);
+    card.appendChild(sec1);
+    const sec2 = document.createElement('div'); sec2.className = 'bench-sec';
+    const s2t = document.createElement('div'); s2t.className = 'bsec-title'; s2t.textContent = 'Model Settings';
+    const s2a = document.createElement('div');
+    s2a.textContent = 'Context: ' + (r.ctx || '–') + ' • Batch: 512 • UBatch: 512';
+    const s2b = document.createElement('div');
+    s2b.textContent = 'CPU Threads: ' + (r.threads || '–') + ' • GPU Layers: 0 • Device: CPU';
+    const s2c = document.createElement('div');
+    s2c.textContent = 'Flash Attention Disabled • Cache Types: q8_0 attempt, f16 fallback';
+    sec2.appendChild(s2t); sec2.appendChild(s2a); sec2.appendChild(s2b); sec2.appendChild(s2c);
+    card.appendChild(sec2);
+    const metrics = document.createElement('div'); metrics.className = 'bench-metrics';
+    const grid = document.createElement('div'); grid.className = 'bench-grid'; grid.style.marginTop = '0';
+    const cell = (num, label, sub2) => {
+      const d = document.createElement('div');
+      const n = document.createElement('div'); n.className = 'bench-num'; n.textContent = num;
+      const l = document.createElement('div'); l.className = 'muted'; l.textContent = label;
+      d.appendChild(n); d.appendChild(l);
+      if (sub2) { const s = document.createElement('div'); s.className = 'muted'; s.textContent = sub2; d.appendChild(s); }
+      return d;
+    };
+    grid.appendChild(cell(r.pp ? r.pp.toFixed(2) + ' t/s' : '–', 'Prompt Processing'));
+    grid.appendChild(cell(r.tg ? r.tg.toFixed(2) + ' t/s' : '–', 'Token Generation'));
+    grid.appendChild(cell(benchFmt(r.total), 'Total Time'));
+    grid.appendChild(cell(r.memPct ? r.memPct.toFixed(1) + '%' : '–', 'Peak Memory',
+      r.memMb ? Math.round(r.memMb) + ' MB / ' + (r.ramGb || '–') + ' GB' : ''));
+    metrics.appendChild(grid);
+    const when = document.createElement('div'); when.className = 'muted'; when.style.marginTop = '.6rem';
+    when.textContent = new Date(r.ts).toLocaleString();
+    metrics.appendChild(when);
+    card.appendChild(metrics);
+    const foot = document.createElement('div'); foot.className = 'muted'; foot.style.marginTop = '.6rem';
+    foot.innerHTML = '<i>Cannot share</i> <span title="Benchmark results stay on this device">ⓘ</span>';
+    card.appendChild(foot);
+    wrap.appendChild(card);
+  });
+}
+const BENCH_BASE = 'Write a short paragraph about mountain landscapes, rivers and village life. ';
+async function benchRunOnce(file, ppTokens, tgTokens) {
+  let prompt = BENCH_BASE;
+  while (prompt.length < ppTokens * 4) prompt += BENCH_BASE;
+  const res = await fetch('/api/chat/stream', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({prompt, max_tokens: tgTokens})
+  });
+  if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = '', doneEv = null;
+  while (true) {
+    const {value, done} = await reader.read(); if (done) break;
+    buf += dec.decode(value, {stream: true});
+    const lines = buf.split('\n'); buf = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue;
+      let ev; try { ev = JSON.parse(line.slice(6)); } catch (_) { continue; }
+      if (ev.type === 'done') doneEv = ev;
+    }
+  }
+  if (!doneEv) throw new Error('No result from server');
+  return doneEv;
+}
+async function loadBenchmark() {
+  $('bCores').textContent = navigator.hardwareConcurrency || '–';
+  $('bBrowser').textContent = (navigator.userAgent || '').slice(0, 60) + '…';
+  const summary = $('bDevSummary');
+  try {
+    const s = await (await fetch('/api/status')).json();
+    if (s) {
+      if (s.ram_total_mb) {
+        benchRamTotalMb = s.ram_total_mb;
+        $('bRam').textContent = (s.ram_used_mb / 1024).toFixed(1) + ' GB used of ' + (s.ram_total_mb / 1024).toFixed(1) + ' GB';
+      }
+      if (s.storage) $('bStorage').textContent = fmtBytes(s.storage.free) + ' free of ' + fmtBytes(s.storage.total);
+      const line1 = navigator.platform || 'This device';
+      const line2 = (navigator.hardwareConcurrency || '?') + ' cores'
+        + (s.ram_total_mb ? ' • ' + Math.round(s.ram_total_mb / 1024) + ' GB' : '');
+      if (summary) summary.innerHTML = escH(line1) + '<br>' + escH(line2);
+      const sel = s.selected || '';
+      const ms = await (await fetch('/api/models')).json();
+      benchModelSizes = {};
+      const opts = ((ms && ms.models) || []).filter(m => m.installed);
+      opts.forEach(m => { benchModelSizes[m.file] = m.installed_mb != null ? m.installed_mb : m.size_mb; });
+      $('bModel').innerHTML = opts.length
+        ? opts.map(m => '<option value="' + escH(m.file) + '"' + (m.file === sel ? ' selected' : '') + '>' + escH(m.name) + '</option>').join('')
+        : '<option value="">No model downloaded — use Models page</option>';
+    }
+  } catch (_) {}
+  paintBenchResults();
+}
+$('benchDevToggle') && ($('benchDevToggle').onclick = () => {
+  const b = $('benchDevBody'), open = b && !b.classList.contains('hidden');
+  if (b) b.classList.toggle('hidden', open);
+  $('benchDevToggle').setAttribute('aria-expanded', String(!open));
+});
+$('bAdvancedToggle') && ($('bAdvancedToggle').onclick = () => {
+  const b = $('bAdvanced'), open = b && !b.classList.contains('hidden');
+  if (b) b.classList.toggle('hidden', open);
+  $('bAdvancedToggle').setAttribute('aria-expanded', String(!open));
+});
+$('bClear') && ($('bClear').onclick = () => { benchSaveList([]); paintBenchResults(); });
+function benchClamp(v, lo, hi, fallback) {
+  const n = parseInt(v, 10);
+  return isNaN(n) ? fallback : Math.max(lo, Math.min(hi, n));
+}
+$('bStart') && ($('bStart').onclick = async () => {
+  const btn = $('bStart'), st = $('bStatus'), file = $('bModel').value;
+  const ppTokens = benchClamp($('bPP') && $('bPP').value, 64, 2048, 512);
+  const tgTokens = benchClamp($('bTG') && $('bTG').value, 16, 512, 128);
+  const reps = benchClamp($('bRep') && $('bRep').value, 1, 5, 3);
+  btn.disabled = true;
+  try {
+    if (file) {
+      await fetch('/api/model/select', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({file})});
+    }
+    const runs = [];
+    for (let i = 0; i < reps; i++) {
+      st.textContent = 'Running generation… rep ' + (i + 1) + '/' + reps;
+      runs.push(await benchRunOnce(file, ppTokens, tgTokens));
+    }
+    const pick = ev => ({
+      pp: ev.pp_tok_s || (ev.stats && ev.stats.pp_tok_s) || 0,
+      tg: ev.tg_tok_s || (ev.stats && ev.stats.tg_tok_s) || 0,
+      ms: ev.ms || (ev.stats && ev.stats.ms) || 0,
+      rss: ev.rss_mb || 0,
+      loaded: String(ev.source || '').startsWith('model:'),
+      model: ev.model || file,
+    });
+    const stats = runs.map(pick);
+    const avg = k => stats.reduce((a, x) => a + (x[k] || 0), 0) / (stats.length || 1);
+    const memMb = Math.max.apply(null, stats.map(x => x.rss || 0).concat([0]));
+    let ctx = null, ramTotal = benchRamTotalMb;
+    try {
+      const s = await (await fetch('/api/status')).json();
+      if (s) { ctx = s.settings ? s.settings.ctx : null; if (s.ram_total_mb) ramTotal = s.ram_total_mb; }
+    } catch (_) {}
+    const selText = $('bModel').selectedOptions && $('bModel').selectedOptions[0]
+      ? $('bModel').selectedOptions[0].textContent : file;
+    const entry = {
+      ts: Date.now(), system: selText || 'no model', loaded: stats.length ? stats[0].loaded : false,
+      model: stats.length ? stats[0].model : file,
+      device: (navigator.platform || 'web') + ' • ' + (navigator.hardwareConcurrency || '?') + ' cores',
+      pp: avg('pp'), tg: avg('tg'),
+      total: stats.reduce((a, x) => a + (x.ms || 0), 0),
+      memMb, memPct: (ramTotal && memMb) ? memMb / ramTotal * 100 : 0,
+      ramGb: ramTotal ? Math.round(ramTotal / 1024) : null,
+      sizeMb: file ? benchModelSizes[file] : null,
+      ppTokens, tgTokens, reps, ctx,
+      threads: Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2)),
+    };
+    const list = benchReadList();
+    list.unshift(entry);
+    benchSaveList(list);
+    st.textContent = '✓ Done in ' + benchFmt(entry.total) + (entry.loaded ? '' : ' (instant mode — no model loaded)');
+    paintBenchResults();
+    refreshStatus();
+  } catch (e) { st.textContent = e.message || 'Benchmark failed'; }
+  btn.disabled = false;
+});
+
+/* ---------------- sending ---------------- */
+async function runSend(text, opts) {
+  opts = opts || {};
+  try { await ensureChat(); } catch (_) {}
+  renderedChatId = currentChatId;
+  if (!opts.reuseUser) addMsg(text, 'user');
+  const aiEl = addMsg('…', 'ai');
+  if (opts.beforeEl && opts.beforeEl.isConnected) box.insertBefore(aiEl, opts.beforeEl);
+  sending = true; sendBtn.innerHTML = ICONS.stop; sendBtn.classList.add('stop');
+  controller = new AbortController();
+  let full = '', doneEv = null;
+  try {
+    const payload = {prompt: text, chat_id: currentChatId};
+    if (activePalId) payload.pal_id = activePalId;
+    payload.think = thinkOn;
+    if (opts.regenMid != null) payload.regen_mid = opts.regenMid;
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST', signal: controller.signal,
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const {value, done} = await reader.read(); if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        let ev; try { ev = JSON.parse(line.slice(6)); } catch (_) { continue; }
+        if (ev.type === 'token') { full += ev.token || ''; aiEl.firstChild.textContent = full; box.scrollTop = box.scrollHeight; }
+        else if (ev.type === 'done') {
+          doneEv = ev;
+          if (ev.chat_id) { currentChatId = ev.chat_id; try { localStorage.setItem('argon_lite_chat', String(currentChatId)); } catch (_) {} }
+          if (ev.reply) { full = ev.reply; aiEl.firstChild.innerHTML = linkify(full); }
+          if (ev.stats) paintStats(aiEl, ev.stats);
+        }
+      }
+    }
+    if (!full.trim()) full = 'No response received.';
+    paintAiContent(aiEl.firstChild, full, 'ai');
+    const meta = metaFor(doneEv);
+    if (meta) { const m = document.createElement('div'); m.className = 'meta'; m.textContent = meta; const acts = aiEl.querySelector('.msg-actions'); if (acts) aiEl.insertBefore(m, acts); else aiEl.appendChild(m); }
+  } catch (err) {
+    aiEl.firstChild.textContent = (err.name === 'AbortError') ? 'Stopped.' : 'Could not reach the local server.';
+  } finally {
+    sending = false; controller = null;
+    paintSendBtn(); sendBtn.classList.remove('stop');
+    input.focus({preventScroll: true});
+    touchChatCache(text); refreshStatus();   // local cache bump — no history refetch
+    backfillMessageIds();
+    if (doneEv && handsFreeOn()) speakText(full, () => { if (micBtn && micBtn.style.display !== 'none') micBtn.click(); });
+    else if (doneEv && autoSpeakOn()) speakText(full);
+  }
+}
+async function send(e) {
+  if (e) e.preventDefault();
+  if (sending) { if (controller) controller.abort(); return; }
+  const text = input.value.trim(); if (!text) return;
+  input.value = ''; input.style.height = 'auto';
+  await runSend(text);
+}
+form.onsubmit = send;
+document.querySelectorAll('.chip').forEach(c => c.onclick = () => { input.value = c.dataset.q; form.requestSubmit(); });
+input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
+input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = Math.min(120, input.scrollHeight) + 'px'; paintSendBtn(); });
+
+/* ---------------- init: one URL per section ----------------
+   History is fetched ONCE here. Section switches (navigateTo/popstate)
+   only swap views — no page reload, no history refetch, and the open
+   conversation's DOM is left untouched. */
+(function init() {
+  loadHistoryList();
+  applyRoute();
+  paintWelcomeChips(); bindChips();
+  refreshStatus();
+  setInterval(refreshStatus, 15000);
+})();
+</script>
 </body>
 </html>
 """
 
 
-_FOLDER_SIZE_CACHE = {"ts": 0.0, "mb": 0.0, "gb": 0.0}
-_FOLDER_SIZE_LOCK = threading.Lock()
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SaathiPal/1.0"
 
-
-def folder_size_mb(force: bool = False) -> float:
-    """Total size of ROM databases + model weights, cached for 30s."""
-    now = time.time()
-    with _FOLDER_SIZE_LOCK:
-        if not force and _FOLDER_SIZE_CACHE["ts"] and now - _FOLDER_SIZE_CACHE["ts"] < 30:
-            return _FOLDER_SIZE_CACHE["mb"]
-        total = 0
-        base = os.path.dirname(os.path.abspath(__file__))
-        for folder, _dirs, files in os.walk(base):
-            if os.sep + ".git" in folder or "__pycache__" in folder:
-                continue
-            for name in files:
-                if name.endswith((".db", ".gguf", ".part", ".safetensors")):
-                    try:
-                        total += os.path.getsize(os.path.join(folder, name))
-                    except OSError:
-                        pass
-        mb = round(total / (1024 ** 2), 2)
-        _FOLDER_SIZE_CACHE.update({"ts": now, "mb": mb, "gb": round(mb / 1024, 3)})
-        return mb
-
-
-def _demo_brain_status() -> dict:
-    """Status of the simulated fallback brain (used when no GGUF is installed)."""
-    try:
-        import demo_brain
-        info = demo_brain.status()
-    except Exception as exc:  # pragma: no cover - defensive
-        return {"enabled": False, "active": False, "error": str(exc)}
-    installed = _installed_models_summary()
-    info["active"] = bool(info.get("enabled")) and installed["count"] == 0
-    info["models_installed"] = installed["count"]
-    return info
-
-
-def _installed_models_summary() -> dict:
-    models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-    files = []
-    try:
-        for name in sorted(os.listdir(models_dir)):
-            path = os.path.join(models_dir, name)
-            if os.path.isfile(path) and name.lower().endswith(".gguf"):
-                size_mb = round(os.path.getsize(path) / (1024 ** 2), 1)
-                if size_mb >= 100:
-                    files.append({"name": name, "size_mb": size_mb})
-    except OSError:
+    def log_message(self, fmt, *args):  # quiet on phones: no per-request logging
         pass
-    return {"count": len(files), "installed": files, "dir": models_dir}
 
-
-class ArgonHandler(BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args) -> None:
-        return
-
-    def _safe_write(self, body: bytes) -> bool:
+    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             self.wfile.write(body)
-            self.wfile.flush()
-            return True
-        except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
-            return False
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
-    def _send_json(self, payload: dict, status: int = 200) -> None:
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self._safe_write(body)
+    def _json(self, obj, status: int = 200) -> None:
+        self._send(json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", status)
 
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", 0))
-        if length <= 0:
-            return {}
-        raw = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-
-    def do_GET(self) -> None:
-        route = self.path.split("?", 1)[0]
-        if len(route) > 1:
-            route = route.rstrip("/")
-        if route in ("", "/", "/index.html") or route in SPA_ROUTES:
-            body = HTML_UI.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            try:
-                self.wfile.write(body)
-            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
-                return
-        elif self.path == "/api/status":
-            storage = check_storage_safety()
-            size_mb = folder_size_mb()
-            storage["folder_size_mb"] = size_mb
-            storage["folder_size_gb"] = round(size_mb / 1024, 3)
-            self._send_json(
-                {
-                    "boot_id": BOOT_ID,
-                    "storage": storage,
-                    "harvester": harvester.get_status(),
-                    "brains": list_cartridges(),
-                    "elite_models": get_elite_model_download_status(),
-                    "llama_update": dict(LLAMA_UPDATE_STATUS),
-                    "offline_mode": get_offline_mode(),
-                    "flux_status": get_flux_rom_status(),
-                    "matrix": {},
-                    "quantum_mode": QUANTUM_MODE["enabled"],
-                    "demo_brain": _demo_brain_status(),
-                    "models": _installed_models_summary(),
-                    "platform": sys.platform,
-                }
-            )
-        elif self.path == "/api/models/download/status":
-            self._send_json(get_elite_model_download_status())
-        elif self.path == "/api/images":
-            self._send_json({"images": list_ssd_images()})
-        elif self.path == "/api/images/vault":
-            self._send_json({"vault": get_image_model_vault()})
-        elif self.path == "/api/benchmark/status":
-            from benchmark_speed import list_benchmark_models
-            self._send_json({"models": list_benchmark_models()})
-        elif self.path == "/api/video/status":
-            self._send_json(get_video_studio_status())
-        elif self.path.startswith("/gallery/videos/"):
-            fname = os.path.basename(self.path.split("?", 1)[0])
-            fpath = os.path.join(VIDEOS_DIR, fname)
-            if os.path.exists(fpath) and os.path.isfile(fpath):
-                ctype = "video/mp4" if fname.lower().endswith(".mp4") else "image/webp"
-                with open(fpath, "rb") as f:
-                    vdata = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(vdata)))
-                self.end_headers()
-                self._safe_write(vdata)
-            else:
-                self._send_json({"error": "Video not found"}, status=404)
-        elif self.path.startswith("/api/ide/files"):
-            parsed = urllib.parse.urlparse(self.path)
-            qs = urllib.parse.parse_qs(parsed.query)
-            req_path = (qs.get("path", [TERMINAL_CWD])[0] or TERMINAL_CWD).strip()
-            if not os.path.exists(req_path):
-                req_path = TERMINAL_CWD
-            items = []
-            try:
-                for name in sorted(os.listdir(req_path), key=lambda x: (not os.path.isdir(os.path.join(req_path, x)), x.lower())):
-                    full = os.path.join(req_path, name)
-                    is_dir = os.path.isdir(full)
-                    size = 0 if is_dir else (os.path.getsize(full) if os.path.exists(full) else 0)
-                    items.append({
-                        "name": name,
-                        "path": full,
-                        "is_dir": is_dir,
-                        "size": size,
-                        "ext": "" if is_dir else os.path.splitext(name)[1].lower(),
-                    })
-                self._send_json({"cwd": os.path.abspath(req_path), "parent": os.path.dirname(os.path.abspath(req_path)), "items": items})
-            except Exception as exc:
-                self._send_json({"error": str(exc), "cwd": req_path, "items": []}, status=400)
-        elif self.path.startswith("/ssd_images/"):
-            fname = os.path.basename(self.path.split("?", 1)[0])
-            fpath = os.path.join(SSD_IMAGES_DIR, fname)
-            if os.path.exists(fpath) and os.path.isfile(fpath):
-                low_fn = fname.lower()
-                ctype = "image/svg+xml" if low_fn.endswith(".svg") else ("image/png" if low_fn.endswith(".png") else "image/jpeg")
-                with open(fpath, "rb") as f:
-                    data = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            else:
-                self._send_json({"error": "Image not found"}, status=404)
-        else:
-            self._send_json({"error": "Not found"}, status=404)
-
-    @staticmethod
-    def _host_allowed(host: str) -> bool:
-        """Loopback, explicitly allow-listed hosts, and sandbox preview domains."""
-        host = (host or "").strip().lower()
-        if not host:
-            return False
-        name, _, port = host.partition(":")
-        if port and port != str(PORT):
-            return False
-        if name in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "::1"):
-            return True
-        for entry in os.environ.get("ARGON_ALLOWED_HOSTS", "").replace(";", ",").split(","):
-            if entry.strip().lower() in (name, host):
-                return True
-        # Live-preview / tunnel domains used by hosted sandboxes.
-        preview_suffixes = (".e2b.app", ".arena.ai", ".ngrok-free.app", ".trycloudflare.com", ".loca.lt")
-        if name.endswith(preview_suffixes):
-            return True
-        return os.environ.get("ARGON_ALLOW_ANY_HOST", "").strip().lower() in ("1", "true", "yes", "on")
-
-    def _request_allowed(self) -> bool:
-        """Same-origin guard: the Host must be trusted and Origin must match it."""
-        host = (self.headers.get("Host") or "").strip().lower()
-        if not self._host_allowed(host):
-            return False
-        origin = (self.headers.get("Origin") or "").strip().lower()
-        if not origin or origin == "null":
-            return True
-        try:
-            origin_host = (urllib.parse.urlsplit(origin).netloc or "").lower()
+            length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            return False
-        return origin_host == host
+            length = 0
+        if length <= 0 or length > 262144:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
-    def do_POST(self) -> None:
-        if not self._request_allowed():
-            host_hdr = (self.headers.get("Host") or "").strip()
-            origin_hdr = (self.headers.get("Origin") or "").strip()
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            reason = "Forbidden Host" if not self._host_allowed(host_hdr) else "CSRF Origin Blocked by ARGON Guard"
-            payload = json.dumps({
-                "error": reason,
-                "hint": "Set ARGON_ALLOWED_HOSTS=<host> (comma separated) to allow another hostname.",
-                "host": host_hdr,
-                "origin": origin_hdr,
-            })
-            self._safe_write(payload.encode("utf-8"))
+    def _post_allowed(self) -> bool:
+        if TOKEN:
+            sent = self.headers.get("X-Argon-Token") or urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get("token", [""])[0]
+            if sent != TOKEN:
+                self._json({"error": "bad token (ARGON_TOKEN)"}, 403)
+                return False
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip()
+        if origin and host and urllib.parse.urlparse(origin).netloc != host:
+            self._json({"error": "cross-origin request blocked"}, 403)
+            return False
+        return True
+
+    def _handle_settings(self, data) -> None:
+        changed_llama = False
+        if "ctx" in data:
+            try:
+                ctx = int(data["ctx"])
+            except (TypeError, ValueError):
+                ctx = None
+            if ctx is not None:
+                ctx = max(256, min(16384, ctx))
+                if ctx != SETTINGS["ctx"]:
+                    SETTINGS["ctx"] = ctx
+                    changed_llama = True
+        for key in ("mlock", "mmap", "repack"):
+            if key in data:
+                v = bool(data[key])
+                if v != SETTINGS[key]:
+                    SETTINGS[key] = v
+                    changed_llama = True
+        if "serve_api" in data:
+            SETTINGS["serve_api"] = bool(data["serve_api"])
+        if "allow_network" in data:
+            SETTINGS["allow_network"] = bool(data["allow_network"])
+        if "api_key" in data:
+            SETTINGS["api_key"] = str(data["api_key"] or "")[:128]
+        if "gen" in data:
+            new_gen = _clean_gen(SETTINGS["gen"], data.get("gen"))
+            if new_gen.get("jinja") != SETTINGS["gen"].get("jinja"):
+                changed_llama = True
+            SETTINGS["gen"] = new_gen
+        if changed_llama:
+            _reload_llama()
+        self._json({"settings": _settings_view()})
+
+    def _v1_gate(self) -> bool:
+        """Local API server gates: enabled? loopback-only? bearer key?"""
+        if not SETTINGS["serve_api"]:
+            self._json({"error": {"message": "Local API server is off — enable it in Settings",
+                                  "type": "invalid_request_error"}}, 404)
+            return False
+        if not SETTINGS["allow_network"] and self.client_address[0] not in ("127.0.0.1", "::1"):
+            self._json({"error": {"message": "API is limited to this device (loopback only)",
+                                  "type": "invalid_request_error"}}, 403)
+            return False
+        key = SETTINGS["api_key"]
+        if key and self.headers.get("Authorization", "") != f"Bearer {key}":
+            self._json({"error": {"message": "missing or wrong API key",
+                                  "type": "invalid_request_error"}}, 401)
+            return False
+        return True
+
+    def _handle_v1_completions(self, data) -> None:
+        if not self._v1_gate():
             return
-        data = self._read_json()
-        if self.path == "/api/chat":
-            q_mode = data.get("quantum_mode")
-            self._send_json(
-                answer_query(
-                    str(data.get("prompt", "")),
-                    model=str(data.get("model", "auto")),
-                    language=str(data.get("language", "auto")),
-                    quantum_mode=q_mode,
-                    swarm_enabled=bool(data.get("swarm_enabled", True)),
-                )
-            )
-        elif self.path == "/api/chat/stream":
+        prompt = ""
+        for m in reversed(data.get("messages") or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                if isinstance(c, str):
+                    prompt = c
+                elif isinstance(c, list):
+                    prompt = "".join(p.get("text", "") for p in c if isinstance(p, dict))
+                break
+        model_name = str(data.get("model") or "saathi")
+        cid = f"chatcmpl-{int(time.time() * 1000)}"
+        created = int(time.time())
+        if data.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
-            lang = str(data.get("language", "auto"))
-            q_mode = data.get("quantum_mode")
-            t_level = str(data.get("thinking_level", "mid"))
-            for ev in stream_query(str(data.get("prompt", "")), language=lang, quantum_mode=q_mode, thinking_level=t_level):
-                chunk = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
-                if not self._safe_write(chunk):
-                    return
-        elif self.path == "/api/harvester/start":
-            self._send_json(harvester.start())
-        elif self.path == "/api/harvester/pause":
-            self._send_json(harvester.pause())
-        elif self.path == "/api/benchmark/run":
-            from benchmark_speed import list_benchmark_models, run_benchmark
-            if str(data.get("action", "")) == "list":
-                self._send_json({"models": list_benchmark_models()})
-            else:
-                self._send_json(run_benchmark(str(data.get("target", "all"))))
-        elif self.path == "/api/security/audit":
-            self._send_json(audit_laptop_security())
-        elif self.path == "/api/security/sast":
-            self._send_json(scan_code_vulnerabilities(str(data.get("code", ""))))
-        elif self.path == "/api/security/patch":
-            self._send_json(auto_patch_code(str(data.get("code", ""))))
-        elif self.path == "/api/security/cve_search":
-            self._send_json(search_cve_vault(str(data.get("query", ""))))
-        elif self.path == "/api/security/cve_download":
-            self._send_json(download_cve_datasets())
-        elif self.path == "/api/chat/clear":
-            self._send_json(clear_chat_history())
-        elif self.path == "/api/offline_mode":
-            self._send_json({"offline_mode": set_offline_mode(bool(data.get("offline", True)))})
-        elif self.path == "/api/models/select":
-            self._send_json(set_selected_mode(str(data.get("mode", "auto"))))
-        elif self.path == "/api/models/verify":
-          self._send_json({"results": verify_elite_model_urls()})
-        elif self.path == "/api/models/cleanup":
-          self._send_json(cleanup_legacy_text_models())
-        elif self.path == "/api/models/update_llama":
-          if LLAMA_UPDATE_STATUS["running"]:
-            self._send_json(dict(LLAMA_UPDATE_STATUS))
-          else:
-            threading.Thread(target=_update_llama_server_background, daemon=True, name="llama-server-updater").start()
-            self._send_json({"running": True, "message": "llama.cpp update started."})
-        elif self.path == "/api/language/select":
-            self._send_json(set_selected_language(str(data.get("language", "auto"))))
-        elif self.path == "/api/quantum/toggle":
-            QUANTUM_MODE["enabled"] = bool(data.get("enabled", True))
-            self._send_json({"quantum_mode": QUANTUM_MODE["enabled"]})
-        elif self.path == "/api/matrix/ingest":
-            added = ingest_into_100m_matrix(str(data.get("text", "")), source_tag=str(data.get("source_tag", "ui_upload")))
-            self._send_json({"added_tokens": added, "matrix": get_matrix_telemetry()})
-        elif self.path == "/api/sandbox/run":
-            global TERMINAL_CWD
-            import subprocess as _sp
-            import sys as _sys
-            code_str = str(data.get("code", "")).strip()
-            mode = str(data.get("mode", "auto")).strip().lower()
-            timeout_sec = int(data.get("timeout", 30))
-            is_term = (mode == "terminal") or code_str.startswith("!")
-            try:
-                if is_term:
-                    cmd = code_str[1:].strip() if code_str.startswith("!") else code_str
-                    low_cmd = cmd.lower()
-                    if low_cmd in ("cls", "clear"):
-                        self._send_json({"stdout": "", "stderr": "", "returncode": 0, "cwd": TERMINAL_CWD, "clear": True})
-                        return
-                    # Persistent cd / drive-switch support
-                    if low_cmd == "cd" or low_cmd.startswith("cd ") or (len(cmd) == 2 and cmd[1] == ":" and cmd[0].isalpha()):
-                        if low_cmd == "cd":
-                            self._send_json({"stdout": TERMINAL_CWD + "\n", "stderr": "", "returncode": 0, "cwd": TERMINAL_CWD})
-                            return
-                        target = cmd if (len(cmd) == 2 and cmd[1] == ":") else cmd[3:].strip().strip('"').strip("'")
-                        if target == "~":
-                            new_dir = os.path.expanduser("~")
-                        elif len(target) == 2 and target[1] == ":" and target[0].isalpha():
-                            new_dir = target.upper() + "\\"
-                        else:
-                            new_dir = os.path.abspath(os.path.join(TERMINAL_CWD, target))
-                        if os.path.isdir(new_dir):
-                            TERMINAL_CWD = new_dir
-                            self._send_json({"stdout": "", "stderr": "", "returncode": 0, "cwd": TERMINAL_CWD})
-                        else:
-                            self._send_json({"stdout": "", "stderr": f"Directory not found: {new_dir}", "returncode": 1, "cwd": TERMINAL_CWD})
-                        return
-                    if os.name == "nt":
-                        proc = _sp.run(
-                            ["powershell.exe", "-NoProfile", "-Command", cmd],
-                            cwd=TERMINAL_CWD,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=timeout_sec,
-                        )
-                    else:
-                        proc = _sp.run(
-                            cmd,
-                            shell=True,
-                            cwd=TERMINAL_CWD,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=timeout_sec,
-                        )
-                else:
-                    proc = _sp.run(
-                        [_sys.executable, "-c", code_str],
-                        cwd=TERMINAL_CWD,
-                        input="1\n2\n3\n4\n5\ny\nn\n",
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout_sec,
-                    )
-                self._send_json({"stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode, "cwd": TERMINAL_CWD})
-            except Exception as exc:
-                self._send_json({"stdout": "", "stderr": str(exc), "returncode": -1, "cwd": TERMINAL_CWD})
-        elif self.path == "/api/image":
-            prompt = str(data.get("prompt", "")).strip()
-            force_offline = bool(data.get("force_offline", False))
-            img = generate_image(prompt, force_offline=force_offline)
-            failed = not img.get("url")
-            self._send_json(
-                {
-                    "reply": (
-                        f"⚠️ Image generation failed: {img.get('mode') or 'unknown error'}"
-                        if failed else f"Generated image for: **{img['prompt']}**"
-                    ),
-                    "ok": not failed,
-                    "image_url": img.get("url", ""),
-                    "image_filename": img.get("filename", ""),
-                    "image_mode": img.get("mode", ""),
-                    "latency_ms": img.get("latency_ms", 0.0),
-                    "source": img.get("mode", ""),
-                    "badge": (
-                        f"⚠️ {img.get('mode', 'error')}" if failed
-                        else f"🎨 {img.get('latency_ms', 0)}ms | {img.get('mode', '')}"
-                    ),
-                }
-            )
-        elif self.path == "/api/generate_image":
-            prompt = str(data.get("prompt", "")).strip()
-            style = str(data.get("style", "Realistic Photo")).strip()
-            width = int(data.get("width", 768))
-            height = int(data.get("height", 768))
-            engine_pref = str(data.get("engine_pref", "auto")).strip()
-            self._send_json(generate_image_hybrid(prompt, style=style, width=width, height=height, engine_pref=engine_pref))
-        elif self.path == "/api/flux/download":
-            import download_flux_rom as dfr
-            self._send_json(dfr.start_flux_download())
-        elif self.path == "/api/flux/status":
-            import download_flux_rom as dfr
-            self._send_json({"flux": get_flux_rom_status(), "download": dfr.get_flux_download_status()})
-        elif self.path == "/api/image/upload":
-            data_url = str(data.get("data_url", ""))
-            filename = os.path.basename(str(data.get("filename", "upload.png"))) or "upload.png"
-            raw_b64 = data_url.split(",", 1)[-1]
-            os.makedirs(SSD_IMAGES_DIR, exist_ok=True)
-            out_name = f"upload_{int(time.time()*1000)}_{filename}"
-            out_path = os.path.join(SSD_IMAGES_DIR, out_name)
-            with open(out_path, "wb") as f:
-                f.write(base64.b64decode(raw_b64))
-            self._send_json({"url": f"/ssd_images/{out_name}", "filename": out_name})
-        elif self.path == "/api/image/edit":
-            image_url = str(data.get("image_url", "")).strip()
-            command = str(data.get("command", "")).strip()
-            mask_b64 = data.get("mask_b64")
-            try:
-                res = apply_image_edit(image_url, command, mask_b64=mask_b64)
-                self._send_json(res)
-            except Exception as exc:
-                self._send_json({"error": str(exc)}, status=400)
-        elif self.path == "/api/ide/files":
-            action = str(data.get("action", "")).strip()
-            if action in ("", "list"):
-                target = str(data.get("path", "")).strip() or TERMINAL_CWD
-                if not os.path.exists(target):
-                    target = TERMINAL_CWD
-                items = []
-                try:
-                    for name in sorted(os.listdir(target), key=lambda x: (not os.path.isdir(os.path.join(target, x)), x.lower())):
-                        full = os.path.join(target, name)
-                        is_dir = os.path.isdir(full)
-                        items.append({
-                            "name": name,
-                            "path": full,
-                            "is_dir": is_dir,
-                            "size": 0 if is_dir or not os.path.exists(full) else os.path.getsize(full),
-                            "ext": "" if is_dir else os.path.splitext(name)[1].lower(),
-                        })
-                    self._send_json({"cwd": os.path.abspath(target), "parent": os.path.dirname(os.path.abspath(target)), "items": items})
-                except Exception as exc:
-                    self._send_json({"error": str(exc), "items": []}, status=400)
-                return
-            target = str(data.get("path", "")).strip()
-            try:
-                if action == "read":
-                    with open(target, "r", encoding="utf-8", errors="replace") as f:
-                        self._send_json({"path": target, "content": f.read()})
-                elif action == "save":
-                    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-                    with open(target, "w", encoding="utf-8") as f:
-                        f.write(str(data.get("content", "")))
-                    self._send_json({"ok": True, "path": target})
-                elif action == "create_file":
-                    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-                    with open(target, "w", encoding="utf-8") as f:
-                        f.write("")
-                    self._send_json({"ok": True, "path": target})
-                elif action == "create_folder":
-                    os.makedirs(target, exist_ok=True)
-                    self._send_json({"ok": True, "path": target})
-                elif action == "rename":
-                    new_path = str(data.get("new_path", "")).strip()
-                    os.rename(target, new_path)
-                    self._send_json({"ok": True, "path": new_path})
-                elif action == "delete":
-                    if os.path.isdir(target):
-                        shutil.rmtree(target)
-                    elif os.path.exists(target):
-                        os.remove(target)
-                    self._send_json({"ok": True})
-                else:
-                    self._send_json({"error": "Unknown action"}, status=400)
-            except Exception as exc:
-                self._send_json({"error": str(exc)}, status=400)
-        elif self.path == "/api/ide/terminal":
-            cmd = str(data.get("cmd", "")).strip()
-            run_file = str(data.get("run_file", "")).strip()
-            if run_file:
-                ext = os.path.splitext(run_file)[1].lower()
-                fdir = os.path.dirname(os.path.abspath(run_file))
-                if os.path.isdir(fdir):
-                    TERMINAL_CWD = fdir
-                if ext == ".py":
-                    cmd = f'"{sys.executable}" "{run_file}"'
-                elif ext == ".js":
-                    cmd = f'node "{run_file}"'
-                elif ext == ".ps1":
-                    cmd = f'powershell -ExecutionPolicy Bypass -File "{run_file}"'
-                else:
-                    cmd = f'"{run_file}"'
 
-            if not cmd:
-                self._send_json({"stdout": "", "stderr": "", "exit_code": 0, "cwd": TERMINAL_CWD})
-                return
-
-            if cmd.lower().startswith("cd ") or cmd.lower() == "cd":
-                arg = cmd[2:].strip().strip('"')
-                if not arg:
-                    self._send_json({"stdout": TERMINAL_CWD, "stderr": "", "exit_code": 0, "cwd": TERMINAL_CWD})
-                    return
-                new_dir = os.path.abspath(os.path.join(TERMINAL_CWD, arg)) if not os.path.isabs(arg) else os.path.abspath(arg)
-                if os.path.isdir(new_dir):
-                    TERMINAL_CWD = new_dir
-                    self._send_json({"stdout": "", "stderr": "", "exit_code": 0, "cwd": TERMINAL_CWD})
-                else:
-                    self._send_json({"stdout": "", "stderr": f"Directory not found: {new_dir}", "exit_code": 1, "cwd": TERMINAL_CWD})
-                return
+            def _chunk(delta, finish=None):
+                body = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                self.wfile.write(f"data: {json.dumps(body)}\n\n".encode("utf-8"))
+                self.wfile.flush()
 
             try:
-                proc = subprocess.run(cmd, shell=True, cwd=TERMINAL_CWD, capture_output=True, text=True, timeout=20)
-                self._send_json({
-                    "stdout": (proc.stdout or "")[:8000],
-                    "stderr": (proc.stderr or "")[:4000],
-                    "exit_code": proc.returncode,
-                    "cwd": TERMINAL_CWD,
-                })
-            except subprocess.TimeoutExpired:
-                self._send_json({"stdout": "", "stderr": "Command timed out after 20s.", "exit_code": 124, "cwd": TERMINAL_CWD})
-            except Exception as exc:
-                self._send_json({"stdout": "", "stderr": str(exc), "exit_code": 1, "cwd": TERMINAL_CWD})
-        elif self.path == "/api/ide/fix_line":
-            code = str(data.get("code", ""))
-            err = str(data.get("error", ""))
-            lang = str(data.get("lang", "python"))
-            self._send_json(line_by_line_fix_code(code, err, lang=lang))
-        elif self.path == "/api/ide/agent":
-            import code_agent
-            try:
-                result = code_agent.run(
-                    prompt=str(data.get("prompt", "")),
-                    mode=str(data.get("mode", "auto")),
-                    path=(str(data.get("path", "")).strip() or None),
-                    cwd=str(data.get("cwd", "") or TERMINAL_CWD),
-                    content=data.get("content") if isinstance(data.get("content"), str) else None,
-                )
-            except Exception as exc:  # never take the server down for an agent request
-                result = {"ok": False, "error": str(exc)}
-            self._send_json(result)
-        elif self.path in ("/api/ide/agent/apply", "/api/ide/agent/discard", "/api/ide/agent/revert"):
-            import code_agent
-            token = str(data.get("token", "")).strip()
-            action = self.path.rsplit("/", 1)[-1]
-            fn = {"apply": code_agent.apply, "discard": code_agent.discard, "revert": code_agent.revert}[action]
-            self._send_json(fn(token))
-        elif self.path == "/api/ide/ai_assist":
-            prompt = str(data.get("prompt", "")).strip()
-            filename = str(data.get("filename", "untitled")).strip()
-            code = str(data.get("code", ""))[:6000]
-            err = str(data.get("error", ""))[:2000]
-            full_prompt = (
-                f"You are Antigravity IDE Coding Agent. Active file: `{filename}`.\n"
-                f"Current file code:\n```\n{code}\n```\n"
-                + (f"Recent terminal error/traceback:\n```\n{err}\n```\n" if err else "")
-                + f"Task: {prompt}\nProvide clean, complete runnable code inside a fenced code block."
-            )
-            res = answer_query(full_prompt, model="auto", swarm_enabled=False)
-            self._send_json({"reply": res.get("reply", ""), "ms": res.get("ms", 0), "gear": res.get("gear", "")})
-        elif self.path == "/api/video/download":
-            fname = str(data.get("filename", "")).strip()
-            self._send_json(start_video_model_download(fname))
-        elif self.path == "/api/video/generate":
-            res = generate_video(
-                prompt=str(data.get("prompt", "")).strip() or "cinematic neon cyberpunk city",
-                engine=str(data.get("engine", "auto")),
-                width=int(data.get("width", 480)),
-                height=int(data.get("height", 320)),
-                fps=int(data.get("fps", 16)),
-                frames=int(data.get("frames", 33)),
-                source_image=data.get("source_image"),
-            )
-            self._send_json(res)
-        elif self.path == "/api/sandbox_run":
-            mode = str(data.get("mode", "python")).strip().lower()
-            code = str(data.get("code", ""))
-            if mode == "terminal":
-                self._send_json(run_safe_terminal_command(code))
-            else:
-                self._send_json(run_code_in_sandbox(code))
-        elif self.path == "/api/models/download":
-          only = data.get("models") if isinstance(data.get("models"), list) else None
-          single = data.get("model")
-          if not only and isinstance(single, str) and single.strip():
-            only = [single.strip()]
-          self._send_json(start_elite_model_download(only))
-        elif self.path == "/api/shutdown":
-            self._send_json({"status": "stopping"})
-            harvester.pause()
-            threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)), daemon=True).start()
-        elif self.path == "/api/images":
-            self._send_json({"images": list_ssd_images()})
-        elif self.path == "/api/images/vault":
-            self._send_json({"vault": get_image_model_vault()})
-        elif self.path == "/api/benchmark/status":
-            from benchmark_speed import list_benchmark_models
-            self._send_json({"models": list_benchmark_models()})
-        elif self.path == "/api/video/status":
-            self._send_json(get_video_studio_status())
-        elif self.path.startswith("/gallery/videos/"):
-            fname = os.path.basename(self.path.split("?", 1)[0])
-            fpath = os.path.join(VIDEOS_DIR, fname)
-            if os.path.exists(fpath) and os.path.isfile(fpath):
-                ctype = "video/mp4" if fname.lower().endswith(".mp4") else "image/webp"
-                with open(fpath, "rb") as f:
-                    vdata = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(vdata)))
-                self.end_headers()
-                self._safe_write(vdata)
-            else:
-                self._send_json({"error": "Video not found"}, status=404)
-        elif self.path.startswith("/api/ide/files"):
-            parsed = urllib.parse.urlparse(self.path)
-            qs = urllib.parse.parse_qs(parsed.query)
-            req_path = (qs.get("path", [TERMINAL_CWD])[0] or TERMINAL_CWD).strip()
-            if not os.path.exists(req_path):
-                req_path = TERMINAL_CWD
-            items = []
-            try:
-                for name in sorted(os.listdir(req_path), key=lambda x: (not os.path.isdir(os.path.join(req_path, x)), x.lower())):
-                    full = os.path.join(req_path, name)
-                    is_dir = os.path.isdir(full)
-                    size = 0 if is_dir else (os.path.getsize(full) if os.path.exists(full) else 0)
-                    items.append({
-                        "name": name,
-                        "path": full,
-                        "is_dir": is_dir,
-                        "size": size,
-                        "ext": "" if is_dir else os.path.splitext(name)[1].lower(),
-                    })
-                self._send_json({"cwd": os.path.abspath(req_path), "parent": os.path.dirname(os.path.abspath(req_path)), "items": items})
-            except Exception as exc:
-                self._send_json({"error": str(exc), "cwd": req_path, "items": []}, status=400)
-        elif self.path.startswith("/ssd_images/"):
-            fname = os.path.basename(self.path.split("?", 1)[0])
-            fpath = os.path.join(SSD_IMAGES_DIR, fname)
-            if os.path.exists(fpath) and os.path.isfile(fpath):
-                low_fn = fname.lower()
-                ctype = "image/svg+xml" if low_fn.endswith(".svg") else ("image/png" if low_fn.endswith(".png") else "image/jpeg")
-                with open(fpath, "rb") as f:
-                    data = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            else:
-                self._send_json({"error": "Image not found"}, status=404)
-        else:
-            self._send_json({"error": "Not found"}, status=404)
-
-
-def _watch_code_changes(server: ThreadingHTTPServer) -> None:
-    """Auto-restart server when any .py file in the project is modified."""
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-
-    def _snapshot() -> dict[str, float]:
-        mtimes = {}
-        for fn in os.listdir(base_dir):
-            if fn.endswith(".py"):
-                p = os.path.join(base_dir, fn)
-                try:
-                    mtimes[p] = os.path.getmtime(p)
-                except OSError:
-                    pass
-        return mtimes
-
-    initial = _snapshot()
-    while True:
-        time.sleep(1.0)
-        current = _snapshot()
-        if current != initial:
-            print("[ARGON-OMEGA] Code change detected! Auto-reloading server...")
-            harvester.pause()
-            server.server_close()
-            os.execv(sys.executable, [sys.executable] + sys.argv)
-
-
-def launch_native_desktop_window(url: str = "http://127.0.0.1:8080") -> None:
-    """Launches ARGON-OMEGA as a standalone native Windows desktop application window."""
-    import subprocess
-    app_paths = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    ]
-    for path in app_paths:
-        if os.path.exists(path):
-            subprocess.Popen([path, f"--app={url}", "--window-size=1280,820"])
+                _chunk({"role": "assistant"})
+                for ev in stream_answer(prompt):
+                    if ev.get("type") == "token":
+                        _chunk({"content": ev.get("token", "")})
+                _chunk({}, "stop")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
-    webbrowser.open(url)
+        res = answer(prompt)
+        self._json({
+            "id": cid, "object": "chat.completion", "created": created, "model": model_name,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": res["reply"]},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        })
 
+    def _chat_id_from_path(self, path: str) -> int | None:
+        prefix = "/api/chats/"
+        if path.startswith(prefix):
+            return _coerce_chat_id(path[len(prefix):])
+        return None
 
-def create_desktop_shortcut() -> None:
-    """Create 'ARGON System AI.lnk' on Windows Desktop pointing to Launch_Argon_System_App.bat."""
-    if os.name != "nt":
-        return
-    try:
-        import subprocess
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        bat_path = os.path.join(base_dir, "Launch_Argon_System_App.bat")
-        lnk_path = os.path.join(os.path.expanduser("~"), "Desktop", "ARGON System AI.lnk")
-        if os.path.exists(bat_path) and not os.path.exists(lnk_path):
-            ps = (
-                f'$s=(New-Object -COM WScript.Shell).CreateShortcut("{lnk_path}");'
-                f'$s.TargetPath="{bat_path}";'
-                f'$s.WorkingDirectory="{base_dir}";'
-                f'$s.Save()'
-            )
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    except Exception:
-        pass
+    # Real website URLs, one per section (like home / about / settings):
+    #   /            chat (home)      /personal   Personal Intelligence
+    #   /chat        chat (alias)     /models     Models
+    #   /chat/<id>   a conversation   /settings   Settings
+    PAGE_ROUTES = {"/", "/index.html", "/chat", "/personal", "/models", "/settings", "/info", "/benchmark", "/pals", "/plus"}
+
+    def do_GET(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        chat_id = self._chat_id_from_path(path)
+        is_chat_page = path.startswith("/chat/") and path[len("/chat/"):].isdigit()
+        if path.startswith("/assets/"):
+            name = os.path.basename(path)
+            assets = {"buddy-logo-48.png": "image/png", "buddy-logo-192.png": "image/png",
+                      "buddy-logo-512.png": "image/png", "plus-hero.jpg": "image/jpeg"}
+            if name in assets:
+                try:
+                    with open(os.path.join(BASE_DIR, "assets", name), "rb") as fh:
+                        self._send(fh.read(), assets[name])
+                except OSError:
+                    self._json({"error": "asset not found"}, 404)
+            else:
+                self._json({"error": "not found"}, 404)
+        elif path in self.PAGE_ROUTES or is_chat_page:
+            self._send(HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            self._json(status_view())
+        elif path == "/v1/models":
+            if self._v1_gate():
+                mid = _loaded_file or _selected_file or "saathi"
+                self._json({"object": "list", "data": [
+                    {"id": mid, "object": "model", "created": int(BOOT_TIME),
+                     "owned_by": "saathi"}]})
+        elif path == "/api/models":
+            ram_now = detect_ram_mb()
+            self._json({"models": _models_view(), "ram_mb_detected": ram_now,
+                        "recommended": recommend(ram_now)["id"] if ram_now else None})
+        elif path == "/api/download/status":
+            with _download_lock:
+                self._json(dict(_download_state))
+        elif path == "/api/chats":
+            self._json({"chats": list_chats()})
+        elif path == "/api/personal":
+            self._json(get_personal())
+        elif path == "/api/pals":
+            self._json({"pals": list_pals(), "global_gen": dict(SETTINGS["gen"]),
+                        "system_gen": GEN_SYSTEM_DEFAULTS,
+                        "talent_defaults": TALENT_DEFAULTS})
+        elif chat_id is not None:
+            chat = get_chat(chat_id)
+            self._json(chat if chat else {"error": "chat not found"},
+                       404 if chat is None else 200)
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_DELETE(self) -> None:
+        if not self._post_allowed():
+            return
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/chats":
+            self._json({"deleted": clear_all_chats()})
+            return
+        parts = [p for p in path.split("/") if p]
+        if (len(parts) == 5 and parts[0] == "api" and parts[1] == "chats"
+                and parts[3] == "messages"):
+            cid = _coerce_chat_id(parts[2])
+            mid = _coerce_chat_id(parts[4])
+            if cid is not None and mid is not None and delete_message(cid, mid):
+                self._json({"deleted": True, "id": mid})
+            else:
+                self._json({"error": "message not found"}, 404)
+            return
+        mem_prefix = "/api/personal/memories/"
+        if path.startswith(mem_prefix):
+            mid = _coerce_chat_id(path[len(mem_prefix):])
+            if mid is not None and delete_memory(mid):
+                self._json({"deleted": True, "id": mid})
+            else:
+                self._json({"error": "memory not found"}, 404)
+            return
+        if path.startswith("/api/pals/"):
+            pid = _coerce_chat_id(path[len("/api/pals/"):])
+            if pid is not None and delete_pal(pid):
+                self._json({"deleted": True, "id": pid})
+            else:
+                self._json({"error": "pal not found"}, 404)
+            return
+        chat_id = self._chat_id_from_path(path)
+        if chat_id is not None and delete_chat(chat_id):
+            self._json({"deleted": True, "id": chat_id})
+        else:
+            self._json({"error": "chat not found"}, 404)
+
+    def _handle_model_upload(self) -> None:
+        """Stream an uploaded .gguf into MODELS_DIR (via a .part temp file)."""
+        name = os.path.basename(urllib.parse.unquote(self.headers.get("X-File-Name") or ""))
+        if not name.lower().endswith(".gguf"):
+            self._json({"error": "only .gguf model files are accepted"}, 400)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._json({"error": "empty upload"}, 400)
+            return
+        os.makedirs(MODELS_DIR, exist_ok=True)
+        final = os.path.join(MODELS_DIR, name)
+        if os.path.exists(final):
+            self._json({"error": "a model with this name already exists"}, 409)
+            return
+        try:
+            if length > shutil.disk_usage(MODELS_DIR).free:
+                self._json({"error": "not enough free storage for this model"}, 413)
+                return
+        except OSError:
+            pass
+        part = final + ".part"
+        got = 0
+        try:
+            with open(part, "wb") as fh:
+                while got < length:
+                    chunk = self.rfile.read(min(1024 * 1024, length - got))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    got += len(chunk)
+        except OSError as exc:
+            self._json({"error": f"write failed: {exc}"}, 500)
+            return
+        if got != length:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            self._json({"error": "upload incomplete"}, 400)
+            return
+        os.replace(part, final)
+        self._json({"ok": True, "file": name, "bytes": got}, 201)
+
+    def do_POST(self) -> None:
+        if not self._post_allowed():
+            return
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/model/upload":
+            self._handle_model_upload()
+            return
+        data = self._read_json()
+        if path == "/api/chats":
+            cid = create_chat(str(data.get("title") or "") or None)
+            self._json({"id": cid, "chat": get_chat(cid)}, 201)
+        elif path == "/api/chats/import":
+            try:
+                n_imported, ids = import_chats(data)
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            self._json({"imported": n_imported, "ids": ids}, 201)
+        elif path.startswith("/api/chats/"):
+            chat_id = _coerce_chat_id(path[len("/api/chats/"):].split("/")[0])
+            if chat_id is None:
+                self._json({"error": "chat not found"}, 404)
+            elif path.endswith("/meta"):
+                summary = update_chat_meta(chat_id, pinned=data.get("pinned"),
+                                           read=data.get("read"),
+                                           title=data.get("title"))
+                if summary is None:
+                    self._json({"error": "chat not found"}, 404)
+                else:
+                    self._json({"chat": summary})
+            elif path.endswith("/duplicate"):
+                dup = duplicate_chat(chat_id)
+                if dup is None:
+                    self._json({"error": "chat not found"}, 404)
+                else:
+                    self._json({"chat": dup}, 201)
+            elif path.endswith("/branch"):
+                result = branch_chat(chat_id, _coerce_chat_id(data.get("message_id")))
+                if result is None:
+                    self._json({"error": "chat or message not found"}, 404)
+                else:
+                    self._json(result, 201)
+            elif "/messages/" in path and path.endswith("/edit"):
+                parts = path.split("/")
+                mid = _coerce_chat_id(parts[5]) if len(parts) > 5 else None
+                ok = edit_message(chat_id, mid, str(data.get("content") or "")) if mid is not None else False
+                if not ok:
+                    self._json({"error": "message not found"}, 404)
+                else:
+                    self._json({"edited": True, "chat": get_chat(chat_id)})
+            elif "/messages/" in path and path.endswith("/report"):
+                parts = path.split("/")
+                mid = _coerce_chat_id(parts[5]) if len(parts) > 5 else None
+                ok = report_message(chat_id, mid) if mid is not None else False
+                if not ok:
+                    self._json({"error": "message not found"}, 404)
+                else:
+                    self._json({"reported": True, "chat": get_chat(chat_id)})
+            else:
+                self._json({"error": "not found"}, 404)
+        elif path == "/api/personal/profile":
+            name = str(data.get("name") or "").strip()[:60] or None
+            about = str(data.get("about") or "").strip()[:500] or None
+            self._json(set_profile(name=name, about=about))
+        elif path == "/api/personal/memories":
+            try:
+                mem = add_memory(str(data.get("text") or ""))
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            self._json({"memory": mem, "personal": get_personal()}, 201)
+        elif path == "/api/personal/clear":
+            clear_personal()
+            self._json({"cleared": True, "personal": get_personal()})
+        elif path == "/api/pals":
+            try:
+                pal = create_pal(data)
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            self._json({"pal": pal, "pals": list_pals()}, 201)
+        elif path.startswith("/api/pals/"):
+            pid = _coerce_chat_id(path[len("/api/pals/"):])
+            try:
+                pal = update_pal(pid, data) if pid is not None else None
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            if pal is None:
+                self._json({"error": "pal not found"}, 404)
+            else:
+                self._json({"pal": pal, "pals": list_pals()})
+        elif path == "/api/chat":
+            self._json(answer(str(data.get("prompt", "")), chat_id=data.get("chat_id"), regen_mid=data.get("regen_mid"), pal_id=data.get("pal_id"), think=data.get("think"), max_tokens=data.get("max_tokens")))
+        elif path == "/api/chat/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for ev in stream_answer(str(data.get("prompt", "")), chat_id=data.get("chat_id"), regen_mid=data.get("regen_mid"), pal_id=data.get("pal_id"), think=data.get("think"), max_tokens=data.get("max_tokens")):
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        elif path == "/api/model/select":
+            global _selected_file
+            fname = os.path.basename(str(data.get("file", "") or ""))
+            if fname:
+                installed = {n.lower(): n for n in _installed_files()}
+                hit = installed.get(fname.lower())
+                if not hit:
+                    self._json({"error": "model not downloaded"}, 400)
+                    return
+                _selected_file = hit
+            else:
+                _selected_file = None
+            if _loaded_file and _selected_file != _loaded_file:
+                stop_llama()
+            self._json({"selected": _selected_file, "status": status_view()})
+        elif path == "/api/model/delete":
+            if delete_model_file(str(data.get("file", ""))):
+                self._json({"deleted": True, "status": status_view()})
+            else:
+                self._json({"error": "model file not found"}, 404)
+        elif path == "/api/model/download":
+            result = _start_download(str(data.get("file", "")), str(data.get("token") or ""))
+            self._json(result, 400 if "error" in result else 200)
+        elif path == "/api/settings":
+            self._handle_settings(data)
+        elif path == "/api/model/offload":
+            _reload_llama()
+            self._json({"offloaded": True})
+        elif path == "/v1/chat/completions":
+            self._handle_v1_completions(data)
+        elif path == "/api/chat/clear":
+            with HISTORY_LOCK:
+                HISTORY.clear()
+            self._json({"cleared": True})
+        else:
+            self._json({"error": "not found"}, 404)
 
 
 def main() -> None:
-    init_db()
-    create_desktop_shortcut()
-    threading.Thread(target=ensure_llama_server, daemon=True).start()
-    local_url = f"http://127.0.0.1:{PORT}"
-    print(f"ARGON-OMEGA Native System App running at {local_url} (127.0.0.1 locked)")
-    threading.Timer(0.8, lambda: launch_native_desktop_window(local_url)).start()
-    server = ThreadingHTTPServer((HOST, PORT), ArgonHandler)
-    threading.Thread(target=_watch_code_changes, args=(server,), daemon=True).start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    ram = detect_ram_mb()
+    rec = recommend(ram)
+    installed = _installed_files()
+    print(f"[Saathi Pal] chat at http://127.0.0.1:{PORT}/  (bind {HOST}:{PORT})", flush=True)
+    print(f"[Saathi Pal] RAM detected: {int(ram)} MB; recommended model: {rec['id']} ({rec['file']})", flush=True)
+    print(f"[Saathi Pal] installed models: {installed or 'none — instant mode until you download one'}", flush=True)
+    print(f"[Saathi Pal] llama-server binary: {_find_llama_bin() or 'not found (see setup scripts)'}", flush=True)
+    print(f"[Saathi Pal] AI engine: {_engine_kind()}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        harvester.pause()
+        pass
+    finally:
+        stop_llama()
         server.server_close()
 
 

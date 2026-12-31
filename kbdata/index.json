@@ -1,0 +1,14 @@
+{
+  "packs": [
+    "world",
+    "cities",
+    "units",
+    "math",
+    "nepal",
+    "phrases"
+  ],
+  "facts": 36126,
+  "raw_bytes": 1255647,
+  "gz_bytes": 524714,
+  "note": "built from mledoze/countries (ODbL), World Bank population, exact unit factors and Nepal's official province/district list"
+}
