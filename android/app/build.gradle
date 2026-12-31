@@ -31,3 +31,18 @@ android {
         jvmTarget = '17'
     }
 }
+
+chaquopy {
+    defaultConfig {
+        // Python 3.13: llama-cpp-python's Android wheels are cp313.
+        version = "3.13"
+        pip {
+            // Android arm64 wheels live on Flet's index, not PyPI.
+            options("--extra-index-url", "https://pypi.flet.dev/simple")
+            install("llama-cpp-python==0.3.32")
+        }
+        // llama_cpp dlopens libllama.so from its package dir via ctypes,
+        // so the package must be extracted to real files at runtime.
+        extractPackages("llama_cpp")
+    }
+}

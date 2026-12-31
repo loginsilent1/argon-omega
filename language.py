@@ -23,7 +23,7 @@ NE_ROMAN = {
     "sakchhu", "sakcha", "parcha", "parne", "thik", "theek", "matra", "pani",
     "tara", "ani", "aba", "ajhai", "dherai", "thorai", "sunnus", "hernus",
     "bhannuhos", "namaskar", "ghar", "bato", "khushi", "dukha", "ramro",
-    "bujhе", "bujhe", "bujhna", "sikne", "padhne", "khana", "pani", "sutne",
+    "bujhe", "bujhna", "sikne", "padhne", "khana", "pani", "sutne",
     "mero naam", "hajurlai", "hajur", "malai pani", "k cha", "k xa", "xa",
     "chha?", "hoina?", "lai", "bata", "sanga", "bhitra", "bahira", "mathi",
     "tala", "agadi", "pachhadi", "aile", "ahile", "bholi", "hijo", "astii",

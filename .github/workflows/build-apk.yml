@@ -13,13 +13,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Set up Python 3.13 (Chaquopy buildPython)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -125,3 +130,18 @@ jobs:
             inside the app). 100% offline once set up. For real on-device AI
             on a phone, see setup_phone.sh in the repo.
           files: saathi-pal-pc.zip
+
+      - name: List llama engine files in the APK
+        if: always()
+        run: |
+          python3 - <<'PYEOF'
+          import zipfile
+          try:
+              z = zipfile.ZipFile("android/app/build/outputs/apk/debug/app-debug.apk")
+              hits = [n for n in z.namelist() if "llama" in n.lower()]
+              for h in hits[:20]:
+                  print(f"::notice title=APK llama file::{h}")
+              print(f"::notice title=APK llama check::{len(hits)} llama paths in APK")
+          except Exception as e:
+              print(f"::warning title=APK llama check::{e}")
+          PYEOF

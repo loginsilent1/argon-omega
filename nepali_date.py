@@ -191,7 +191,7 @@ def today_bs(d=None):
 
 
 def _np_digits(text):
-    return "".join(chr(ord(c) + 0x0966 - 0x30) if c.isdigit() else c for c in str(text))
+    return "".join(chr(ord(c) + 0x0966 - 0x30) if "0" <= c <= "9" else c for c in str(text))
 
 
 def format_bs(bs, lang="en", digits="ascii"):

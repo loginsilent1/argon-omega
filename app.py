@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -1616,17 +1617,40 @@ _download_state = {"running": False, "file": None, "done": 0, "total": 0, "error
 _download_lock = threading.Lock()
 _engine_install_state = {"running": False, "ok": None, "error": None, "tail": ""}
 _engine_install_lock = threading.Lock()
+_llama_lib_prepped = False
 
 
 def _engine_pref() -> str:
     return (os.environ.get("ARGON_ENGINE") or "auto").strip().lower()
 
 
+def _prepare_llama_cpp_lib() -> None:
+    """On Android (Chaquopy), llama_cpp loads libllama.so via ctypes from
+    its package directory; extracted packages live under the app files
+    dir. Point LLAMA_CPP_LIB_PATH at the library so the import finds it.
+    No-op on desktop and once LLAMA_CPP_LIB_PATH is set."""
+    global _llama_lib_prepped
+    if _llama_lib_prepped or os.environ.get("LLAMA_CPP_LIB_PATH"):
+        return
+    _llama_lib_prepped = True
+    try:
+        base = os.path.join(os.path.dirname(os.path.abspath(HISTORY_DB)), "chaquo")
+        for dirpath, dirnames, filenames in os.walk(base):
+            if "libllama.so" in filenames:
+                os.environ["LLAMA_CPP_LIB_PATH"] = dirpath
+                return
+            if dirpath[len(base):].count(os.sep) > 4:
+                dirnames[:] = []
+    except Exception:
+        pass
+
+
 def _llama_cpp_importable() -> bool:
     """Raw import check for the llama-cpp-python bindings, ignoring the
     ARGON_ENGINE preference (used to verify a fresh engine install)."""
+    _prepare_llama_cpp_lib()
     try:
-        import llama_cpp  # noqa: F401
+        __import__("llama_cpp")
         return True
     except Exception:
         return False
@@ -1664,6 +1688,7 @@ def _local_llama_instance(base: str, path: str):
         _local_llama = None
         _local_llama_key = None
         gc.collect()
+        _prepare_llama_cpp_lib()
         from llama_cpp import Llama
         threads = max(1, min(4, os.cpu_count() or 2))
         try:
@@ -2456,6 +2481,11 @@ def _pip_install_engine() -> tuple[int, str]:
     """pip-install the in-process llama.cpp engine (llama-cpp-python) into
     this Python environment. Returns (exit_code, output_tail). Kept as a
     separate function so tests can stub the slow/network part."""
+    if sys.platform.startswith("android"):
+        # Chaquopy has no pip; the engine ships inside the APK instead.
+        return 1, ("pip is not available inside the Android app - the "
+                   "llama.cpp engine is bundled into the APK; update the "
+                   "APK to refresh it.")
     cmd = [sys.executable, "-m", "pip", "install",
            "--disable-pip-version-check", "llama-cpp-python"]
     try:
@@ -4978,8 +5008,6 @@ function renderPalsPage() {
 function openPalsSheet(tab) { pickerTab = tab || 'pals'; renderPalsSheet(); $('palsSheet').classList.remove('hidden'); }
 $('palBtn') && ($('palBtn').onclick = () => openPalsSheet('pals'));
 $('palsSheetClose') && ($('palsSheetClose').onclick = () => $('palsSheet').classList.add('hidden'));
-$('palNewBtn') && ($('palNewBtn').onclick = () => { $('palsSheet').classList.add('hidden'); openEditPal(null); });
-$('palGoModels') && ($('palGoModels').onclick = () => { $('palsSheet').classList.add('hidden'); navigateTo('/models'); });
 $('palsNewPageBtn') && ($('palsNewPageBtn').onclick = () => openEditPal(null));
 $('sGoPals') && ($('sGoPals').onclick = () => navigateTo('/pals'));
 $('sGoGen') && ($('sGoGen').onclick = () => openGenSheet({mode: 'global'}));
@@ -5818,6 +5846,9 @@ input.addEventListener('input', () => { input.style.height = 'auto'; input.style
 """
 
 
+MAX_JSON_BYTES = 4 * 1024 * 1024  # generous for chat imports; absurd bodies rejected
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "SaathiPal/1.0"
 
@@ -5843,7 +5874,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if length <= 0 or length > 262144:
+        if length <= 0 or length > MAX_JSON_BYTES:
             return {}
         raw = self.rfile.read(length)
         try:
@@ -5976,7 +6007,24 @@ class Handler(BaseHTTPRequestHandler):
     #   /chat/<id>   a conversation   /settings   Settings
     PAGE_ROUTES = {"/", "/index.html", "/chat", "/personal", "/models", "/settings", "/info", "/benchmark", "/pals", "/plus"}
 
+    def _guarded(self, fn) -> None:
+        """Run a request handler; turn unexpected exceptions into a JSON
+        500 instead of a dropped connection (client went away = silence)."""
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            traceback.print_exc()
+            try:
+                self._json({"error": "internal server error"}, 500)
+            except Exception:
+                pass
+
     def do_GET(self) -> None:
+        self._guarded(self._do_GET)
+
+    def _do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         chat_id = self._chat_id_from_path(path)
         is_chat_page = path.startswith("/chat/") and path[len("/chat/"):].isdigit()
@@ -6106,10 +6154,22 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             self._json({"error": "upload incomplete"}, 400)
             return
+        with open(part, "rb") as fh:
+            magic = fh.read(4)
+        if magic != b"GGUF":
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            self._json({"error": "uploaded file is not a GGUF model"}, 400)
+            return
         os.replace(part, final)
         self._json({"ok": True, "file": name, "bytes": got}, 201)
 
     def do_POST(self) -> None:
+        self._guarded(self._do_POST)
+
+    def _do_POST(self) -> None:
         if not self._post_allowed():
             return
         path = urllib.parse.urlparse(self.path).path

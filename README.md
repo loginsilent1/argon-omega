@@ -50,11 +50,13 @@ push to this branch (`.github/workflows/build-apk.yml`) — download the
 `saathi-pal-apk` artifact from the run, or build locally with
 `cd android && gradle assembleDebug` (needs JDK 17 + Android SDK 34).
 
-Note: the APK has no llama.cpp engine binary yet, so inside the APK the
-app runs in **instant mode** (greetings, math, facts, memory, pals,
-chat history — the full UI). For full on-device model replies on the
-phone use the Termux setup above (in-process llama.cpp), or the PC
-build.
+The APK **bundles the llama.cpp engine** (`llama-cpp-python` via
+Chaquopy's pip block, Python 3.13 — see `android/app/build.gradle`), so
+downloaded GGUF models run **in-process on the phone**, PocketPal-style,
+with no separate server binary. If the engine ever fails to load, the
+app falls back to **instant mode** (greetings, math, facts, memory,
+pals, chat history — the full UI). The Termux setup above remains the
+lightweight alternative.
 
 ## Model download setup
 

@@ -47,7 +47,7 @@ def resample(values, rate, target=TARGET_RATE):
     """
     import array
     n_in = len(values)
-    if n_in == 0 or rate == target:
+    if n_in == 0 or not rate or rate == target:
         return values, rate
     n_out = max(1, int(round(n_in * target / rate)))
     if n_in == 1:
@@ -69,13 +69,13 @@ def normalise_wav(raw, max_seconds=30.0):
     if parsed is None:
         return raw                     # not a WAV — let the STT layer complain
     frames, channels, width, rate = parsed
+    orig_len = len(frames)
 
     limit = int(rate * max_seconds) * width * channels
     if limit and len(frames) > limit:
         frames = frames[:limit]        # a voice command is never a podcast
 
-    if rate == TARGET_RATE and channels == 1 and width == 2 and len(frames) == len(
-            _read_wav(raw)[0]):
+    if rate == TARGET_RATE and channels == 1 and width == 2 and len(frames) == orig_len:
         return raw                     # already perfect and not trimmed
 
     mono = _to_mono16(frames, width, channels)

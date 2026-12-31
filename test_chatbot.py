@@ -358,6 +358,139 @@ class RamDetectionTest(unittest.TestCase):
             self.assertLessEqual(avail, total)
 
 
+
+class QaRegressionTest(unittest.TestCase):
+    """Task-42 QA-sweep regressions: zero-rate voice resample, Nepali digit
+    conversion, romanized-Nepali table purity, JSON body cap, downloader
+    integrity (GGUF magic + stale .part restart), Android engine guards."""
+
+    def test_voice_resample_zero_rate_does_not_crash(self):
+        import array
+        import voice
+        vals = array.array("h", [1, -2, 3, 1000])
+        out, rate = voice.resample(vals, 0)
+        self.assertEqual(list(out), [1, -2, 3, 1000])
+        self.assertEqual(rate, 0)
+
+    def test_voice_duration_unknown_input(self):
+        import voice
+        self.assertEqual(voice.duration_ms(b"not a wav"), 0)
+
+    def test_np_digits_leave_non_ascii_digits_alone(self):
+        import nepali_date
+        # '५' is already a Devanagari digit (must pass through); '2' converts.
+        self.assertEqual(nepali_date._np_digits("५2"), "५२")
+        self.assertIn("२०८२", nepali_date.format_bs((2082, 9, 11), "ne", "ne"))
+
+    def test_ne_roman_table_is_pure_ascii(self):
+        import language
+        self.assertTrue(all(w.isascii() for w in language.NE_ROMAN))
+        self.assertIn("bujhe", language.NE_ROMAN)
+
+    def _fake_handler(self, body):
+        import io
+        h = app.Handler.__new__(app.Handler)
+        h.headers = {"Content-Length": str(len(body))}
+        h.rfile = io.BytesIO(body)
+        return h
+
+    def test_read_json_accepts_300kb_rejects_5mb(self):
+        import json as _json
+        small = _json.dumps({"prompt": "x" * 300_000}).encode()
+        got = self._fake_handler(small)._read_json()
+        self.assertEqual(len(got.get("prompt", "")), 300_000)
+        big = _json.dumps({"prompt": "x" * 5_000_000}).encode()
+        self.assertEqual(self._fake_handler(big)._read_json(), {})
+
+    def test_pip_install_engine_android_guard(self):
+        orig = sys.platform
+        try:
+            sys.platform = "android"
+            rc, tail = app._pip_install_engine()
+            self.assertEqual(rc, 1)
+            self.assertIn("bundled into the APK", tail)
+        finally:
+            sys.platform = orig
+
+    def test_prepare_llama_cpp_lib_finds_extracted_library(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        libdir = os.path.join(tmp.name, "chaquo", "llama_cpp")
+        os.makedirs(libdir)
+        with open(os.path.join(libdir, "libllama.so"), "wb") as fh:
+            fh.write(b"\x7fELF")
+        orig_db = app.HISTORY_DB
+        orig_flag = app._llama_lib_prepped
+        orig_env = os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+
+        def restore():
+            app.HISTORY_DB = orig_db
+            app._llama_lib_prepped = orig_flag
+            if orig_env is None:
+                os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+            else:
+                os.environ["LLAMA_CPP_LIB_PATH"] = orig_env
+
+        self.addCleanup(restore)
+        app.HISTORY_DB = os.path.join(tmp.name, "chat_history.db")
+        app._llama_lib_prepped = False
+        app._prepare_llama_cpp_lib()
+        self.assertEqual(os.environ.get("LLAMA_CPP_LIB_PATH"), libdir)
+
+    def _fake_resp(self, content, status=200):
+        import io
+
+        class Resp:
+            pass
+
+        r = Resp()
+        r.status = status
+        r.headers = {"Content-Length": str(len(content))}
+        r._buf = io.BytesIO(content)
+        r.read = r._buf.read
+        r.close = lambda: None
+        return r
+
+    def test_download_rejects_non_gguf_body(self):
+        import download_models
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dest = os.path.join(tmp.name, "m.gguf")
+        orig_open = download_models._open
+        self.addCleanup(lambda: setattr(download_models, "_open", orig_open))
+        download_models._open = lambda url, offset, headers=None: \
+            self._fake_resp(b"<html>404</html>")
+        with self.assertRaises(IOError):
+            download_models.download_file("http://x/m.gguf", dest)
+        self.assertFalse(os.path.exists(dest))
+        self.assertFalse(os.path.exists(dest + ".part"))
+
+    def test_download_restarts_stale_part_on_416(self):
+        import urllib.error
+        import download_models
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dest = os.path.join(tmp.name, "m.gguf")
+        with open(dest + ".part", "wb") as fh:
+            fh.write(b"STALE" * 100)  # stale partial from an older file
+        orig_open = download_models._open
+        self.addCleanup(lambda: setattr(download_models, "_open", orig_open))
+        calls = {"n": 0}
+
+        def fake_open(url, offset, headers=None):
+            calls["n"] += 1
+            if offset:
+                raise urllib.error.HTTPError(url, 416, "Range Not Satisfiable", {}, None)
+            return self._fake_resp(b"GGUF" + b"x" * 96)
+
+        download_models._open = fake_open
+        out = download_models.download_file("http://x/m.gguf", dest)
+        self.assertEqual(out, dest)
+        self.assertEqual(calls["n"], 2)
+        with open(dest, "rb") as fh:
+            self.assertEqual(fh.read(), b"GGUF" + b"x" * 96)
+
+
 class HistoryTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -465,7 +598,7 @@ class PersonalIntelligenceTest(unittest.TestCase):
 
     def test_premise_beats_memory_saving(self):
         # a false premise must be corrected, not stored as a "fact"
-        r = app.answer("remember that Nepal is the richest country")
+        app.answer("remember that Nepal is the richest country")
         # 'remember that ...' matches the memory pattern first by design for
         # explicit remember requests; the assertion form must still correct:
         r2 = app.answer("nepal is richest country in world yes")
@@ -500,7 +633,7 @@ class _RangeHandler(BaseHTTPRequestHandler):
 class DownloaderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.payload = (b"argon-lite-qa-" * 20000)[:300_000]
+        cls.payload = (b"GGUF" + b"argon-lite-qa-" * 20000)[:300_000]
         cls.handler_cls = type("H", (_RangeHandler,), {"payload": cls.payload})
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), cls.handler_cls)
         cls.port = cls.server.server_address[1]
@@ -586,6 +719,25 @@ class LiveServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Saathi Pal", body)
         self.assertIn("promptInput", body)
+
+    def _raw_upload(self, name, body):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+        conn.request("POST", "/api/model/upload", body=body,
+                     headers={"X-File-Name": name,
+                              "Content-Type": "application/octet-stream"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status
+
+    def test_upload_rejects_non_gguf(self):
+        status = self._raw_upload("qa-bogus.gguf", b"<html>not a model</html>......")
+        self.assertEqual(status, 400)
+
+    def test_upload_accepts_gguf(self):
+        status = self._raw_upload("qa-real.gguf", b"GGUF" + b"\0" * 4096)
+        self.assertEqual(status, 201)
 
     def test_status_and_phone_class_ram(self):
         status, body = _http("GET", "/api/status")
@@ -918,8 +1070,8 @@ class LiveServerTest(unittest.TestCase):
         # >50 MB for the success case (partial-download guard counts it as
         # installed); tiny bodies for the early-reject cases, where the
         # server replies before reading the request body.
-        big = b"FAKEGGUF" + b"x" * (51 * 1024 * 1024)
-        small = b"FAKEGGUF" + b"x" * 64
+        big = b"GGUFxxxx" + b"x" * (51 * 1024 * 1024)
+        small = b"GGUFxxxx" + b"x" * 64
 
         def raw_post(name, body):
             conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
@@ -1643,7 +1795,6 @@ class PalsUnitTest(unittest.TestCase):
     def test_payload_defaults_without_pal(self):
         orig = app.personal_context_text
         app.personal_context_text = lambda: ""
-        orig_gen = dict(app.SETTINGS["gen"])
         try:
             body = json.loads(app._payload("hi", False, None, None))
         finally:

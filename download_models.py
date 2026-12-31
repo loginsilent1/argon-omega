@@ -52,15 +52,29 @@ def download_file(url: str, dest: str, progress=None, chunk: int = 256 * 1024,
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     part = dest + ".part"
     offset = os.path.getsize(part) if os.path.exists(part) else 0
-    started = time.time()
 
-    resp = _open(url, offset, headers)
+    try:
+        resp = _open(url, offset, headers)
+    except urllib.error.HTTPError as exc:
+        if not (offset and exc.code == 416):
+            raise
+        # Stale .part from a different/older file (Range unsatisfiable):
+        # discard it and restart cleanly instead of failing forever.
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        offset = 0
+        resp = _open(url, 0, headers)
     try:
         status = getattr(resp, "status", 200)
         if offset and status != 206:      # server ignored Range: start over
             offset = 0
         total_header = resp.headers.get("Content-Length")
-        total = (int(total_header) + offset) if total_header else 0
+        try:
+            total = (int(total_header) + offset) if total_header else 0
+        except ValueError:
+            total = 0
         mode = "ab" if offset else "wb"
         done = offset
         with open(part, mode) as fh:
@@ -79,7 +93,20 @@ def download_file(url: str, dest: str, progress=None, chunk: int = 256 * 1024,
     if size <= 0:
         raise IOError(f"download produced an empty file: {url}")
     if total and size != total:
+        if size > total:  # corrupt/stale partial can never resume correctly
+            try:
+                os.remove(part)
+            except OSError:
+                pass
         raise IOError(f"download incomplete: got {size} of {total} bytes (rerun to resume)")
+    with open(part, "rb") as fh:
+        magic = fh.read(4)
+    if magic != b"GGUF":  # e.g. an HTML error page saved as the model
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise IOError(f"downloaded file is not a GGUF model (starts {magic!r})")
     os.replace(part, dest)
     return dest
 
