@@ -12,6 +12,14 @@ A **100% offline local-AI chatbot** — one job, done fast. It runs on a
 > Argon-Omega studio (IDE, image/video, security lab…) is untouched on
 > `master` if you ever want it back.
 
+## PocketPal-style edition (separate folder)
+
+[`saathi-pal-pocketpal/`](saathi-pal-pocketpal/) is a copy of the whole
+app — frontend and backend — split into `frontend/` (HTML/CSS/JS) and
+`backend/` (Python server), rebranded with a crimson Saathi theme.
+The root app above is unchanged; run the edition with
+`saathi-pal-pocketpal/start.sh` (or `start.bat`).
+
 ## Quick start
 
 ### Phone (Android / Termux) — 1 GB RAM friendly

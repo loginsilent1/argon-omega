@@ -1,0 +1,14 @@
+# Saathi Pal core (app.py) needs NO third-party packages: the HTTP server,
+# UI, math, model downloads and the knowledge base are all Python standard
+# library, so it runs anywhere Python 3.9+ does.
+#
+# The AI engine that runs downloaded GGUF models ships INSIDE Saathi Pal,
+# PocketPal-style — nothing to install:
+#   * Android APK: llama-cpp-python is bundled into the APK (Chaquopy).
+#   * PC zip: a ready llama-server build is bundled per platform under
+#     bin/windows/, bin/linux/, bin/macos/ (app.py finds it automatically).
+# The pip line below is only for manual/Termux setups (setup_phone.sh
+# installs it there); the app's Models page "Install AI engine" button
+# runs the same pip install as a desktop fallback. Without any engine,
+# Saathi Pal runs in instant mode (greetings/math/facts).
+llama-cpp-python
