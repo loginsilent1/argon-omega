@@ -2507,5 +2507,63 @@ class EngineRemake47Test(unittest.TestCase):
         self.assertIsNone(app._engine_last_error)
 
 
+
+class PocketPalEngine48Test(unittest.TestCase):
+    """Task #48: PocketPal 1.25.1's engine (librnllama.so) is copied
+    into the repo, preferred by the loader, and shipped in every
+    APK/zip by CI."""
+
+    def _root(self, rel):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel)
+
+    def test_pocketpal_engine_libs_in_repo(self):
+        lib = self._root("pocketpal-engine/arm64-v8a/librnllama.so")
+        self.assertTrue(os.path.isfile(lib))
+        self.assertGreater(os.path.getsize(lib), 10_000_000)
+        with open(lib, "rb") as fh:
+            self.assertEqual(fh.read(4), b"\x7fELF")
+        self.assertTrue(os.path.isfile(
+            self._root("pocketpal-engine/arm64-v8a/libc++_shared.so")))
+        self.assertTrue(os.path.isfile(self._root("pocketpal-engine/ENGINE.md")))
+
+    def test_prepare_prefers_pocketpal_engine_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            pp = os.path.join(td, "pocketpal")
+            wheel = os.path.join(td, "llama_cpp", "lib")
+            for d in (pp, wheel):
+                os.makedirs(d)
+                open(os.path.join(d, "libllama.so"), "wb").close()
+            saved = (app._llama_lib_prepped, app._llama_lib_last_try,
+                     getattr(app, "_llama_lib_last_key", None),
+                     os.environ.get("LLAMA_CPP_LIB_PATH"))
+            app._llama_lib_prepped = False
+            app._llama_lib_last_try = 0.0
+            app._llama_lib_last_key = None
+            os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+            sys.path.insert(0, td)
+            try:
+                self.assertTrue(app._prepare_llama_cpp_lib())
+                self.assertEqual(os.environ.get("LLAMA_CPP_LIB_PATH"), pp)
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop("llama_cpp", None)
+                (app._llama_lib_prepped, app._llama_lib_last_try,
+                 app._llama_lib_last_key) = saved[:3]
+                if saved[3] is None:
+                    os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+                else:
+                    os.environ["LLAMA_CPP_LIB_PATH"] = saved[3]
+
+    def test_workflow_ships_pocketpal_engine(self):
+        with open(self._root(".github/workflows/build-apk.yml"),
+                  encoding="utf-8") as fh:
+            wf = fh.read()
+        self.assertIn("pocketpal-engine/arm64-v8a/librnllama.so", wf)
+        self.assertIn("assets/chaquo/python/pocketpal/libllama.so", wf)
+        self.assertIn("jniLibs/arm64-v8a/libllama.so", wf)
+        self.assertIn("cp -r pocketpal-engine saathi-pal/pocketpal-engine", wf)
+        self.assertIn("saathi-pal-pocketpal-edition/pocketpal-engine", wf)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -17,3 +17,6 @@ android/build/
 android/app/build/
 android/local.properties
 *.apk
+
+# user-provided reference APKs (engine libs extracted into pocketpal-engine/)
+google_drive/

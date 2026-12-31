@@ -43,6 +43,12 @@ jobs:
           cp -r kbdata android/app/src/main/assets/chaquo/python/
           cp -r assets android/app/src/main/assets/chaquo/python/
           cp assets/buddy-logo-192.png android/app/src/main/res/drawable/ic_launcher.png
+
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets/chaquo/python/pocketpal
+          cp pocketpal-engine/arm64-v8a/librnllama.so android/app/src/main/jniLibs/arm64-v8a/libllama.so
+          cp pocketpal-engine/arm64-v8a/libc++_shared.so android/app/src/main/jniLibs/arm64-v8a/
+          cp pocketpal-engine/arm64-v8a/librnllama.so android/app/src/main/assets/chaquo/python/pocketpal/libllama.so
+          ls -la android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets/chaquo/python/pocketpal
           ls android/app/src/main/python android/app/src/main/assets/chaquo/python
 
       - name: Build debug APK
@@ -125,6 +131,7 @@ jobs:
           mkdir -p saathi-pal/models
           cp app.py models_catalog.py download_models.py buddy_commands.py voice.py language.py nepali_date.py requirements.txt README.md setup.sh setup.bat setup_phone.sh start.sh start.bat saathi-pal/
           cp -r kbdata assets saathi-pal/
+          cp -r pocketpal-engine saathi-pal/pocketpal-engine
           touch saathi-pal/models/.gitkeep
           # Bundle a ready llama.cpp engine per platform (PocketPal-style:
           # unzip and chat — no pip engine install). Only llama-server and
@@ -149,6 +156,7 @@ jobs:
           find "$(dirname "$SRV")" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' \) -exec cp {} saathi-pal/bin/macos/ \;
           chmod +x saathi-pal/bin/linux/llama-server saathi-pal/bin/macos/llama-server
           rm -rf dl
+          test -f saathi-pal/pocketpal-engine/arm64-v8a/librnllama.so
           ls -la saathi-pal/bin/windows saathi-pal/bin/linux saathi-pal/bin/macos
           zip -qr saathi-pal-pc.zip saathi-pal
           ls -la saathi-pal-pc.zip
@@ -176,6 +184,11 @@ jobs:
           cp saathi-pal-pocketpal/backend/models_catalog.py saathi-pal-pocketpal/backend/download_models.py saathi-pal-pocketpal/backend/buddy_commands.py saathi-pal-pocketpal/backend/voice.py saathi-pal-pocketpal/backend/language.py saathi-pal-pocketpal/backend/nepali_date.py $PYDIR/
           rm -rf android/app/src/main/assets/chaquo/python/frontend
           cp -r saathi-pal-pocketpal/frontend android/app/src/main/assets/chaquo/python/frontend
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets/chaquo/python/pocketpal
+          cp pocketpal-engine/arm64-v8a/librnllama.so android/app/src/main/jniLibs/arm64-v8a/libllama.so
+          cp pocketpal-engine/arm64-v8a/libc++_shared.so android/app/src/main/jniLibs/arm64-v8a/
+          cp pocketpal-engine/arm64-v8a/librnllama.so android/app/src/main/assets/chaquo/python/pocketpal/libllama.so
+          ls -la android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets/chaquo/python/pocketpal
           python3 - <<'PYEOF'
           p = "android/app/src/main/python/app.py"
           s = open(p, encoding="utf-8").read()
@@ -211,6 +224,7 @@ jobs:
           cp -r $ED/frontend saathi-pal-pocketpal-edition/frontend
           cp $ED/backend/server.py $ED/backend/models_catalog.py $ED/backend/download_models.py $ED/backend/buddy_commands.py $ED/backend/voice.py $ED/backend/language.py $ED/backend/nepali_date.py $ED/backend/requirements.txt saathi-pal-pocketpal-edition/backend/
           cp -r $ED/backend/kbdata $ED/backend/assets saathi-pal-pocketpal-edition/backend/
+          cp -r pocketpal-engine saathi-pal-pocketpal-edition/pocketpal-engine
           cp $ED/start.sh $ED/start.bat $ED/setup.sh $ED/README.md saathi-pal-pocketpal-edition/
           touch saathi-pal-pocketpal-edition/backend/models/.gitkeep
           LLAMA_TAG=b13866
@@ -237,6 +251,7 @@ jobs:
           test -f saathi-pal-pocketpal-edition/frontend/app.js
           test -f saathi-pal-pocketpal-edition/frontend/styles.css
           test -f saathi-pal-pocketpal-edition/backend/server.py
+          test -f saathi-pal-pocketpal-edition/pocketpal-engine/arm64-v8a/librnllama.so
           test -f saathi-pal-pocketpal-edition/backend/bin/windows/llama-server.exe
           test -f saathi-pal-pocketpal-edition/backend/bin/linux/llama-server
           test -f saathi-pal-pocketpal-edition/backend/bin/macos/llama-server

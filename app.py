@@ -1947,6 +1947,48 @@ def _find_libllama_dirs() -> list[str]:
                         found.append(dirpath)
                     return
 
+    def _dir_has_lib(d: str) -> bool:
+        try:
+            return any(n.startswith("libllama")
+                       and (n.endswith(".so") or ".so." in n)
+                       for n in os.listdir(d))
+        except OSError:
+            return False
+
+    def _pocketpal_usable(d: str) -> bool:
+        """PocketPal's librnllama must export the core llama.cpp C API
+        that llama-cpp-python binds. If it loads but symbols are
+        missing, skip it and keep the wheel library. If it cannot be
+        loaded here at all (fake/wrong-arch file), don't block."""
+        try:
+            import ctypes
+            names = [n for n in os.listdir(d)
+                     if n.startswith("libllama")
+                     and (n.endswith(".so") or ".so." in n)]
+            if not names:
+                return False
+            lib = ctypes.CDLL(os.path.join(d, sorted(names)[0]),
+                              mode=ctypes.RTLD_GLOBAL)
+        except Exception:
+            return True
+        required = ("llama_backend_init", "llama_model_load_from_file",
+                    "llama_model_default_params", "llama_context_default_params",
+                    "llama_decode", "llama_batch_init", "llama_free",
+                    "llama_model_free")
+        return all(hasattr(lib, s) for s in required)
+
+    # 0) PocketPal engine first (bundled copy of PocketPal 1.25.1's
+    #    librnllama llama.cpp build — see pocketpal-engine/ENGINE.md).
+    #    Disable with ARGON_NO_POCKETPAL_ENGINE=1.
+    if not os.environ.get("ARGON_NO_POCKETPAL_ENGINE"):
+        for entry in sys.path:
+            root = os.path.abspath(entry) if entry else os.getcwd()
+            cand = os.path.join(root, "pocketpal")
+            if _dir_has_lib(cand) and _pocketpal_usable(cand):
+                seen.add(cand)
+                found.append(cand)
+                return found
+
     locs = []
     try:
         import importlib.util
@@ -2107,7 +2149,13 @@ def _local_llama_instance(base: str, path: str):
                 kwargs = {k: v for k, v in kwargs.items() if k in params}
         except (TypeError, ValueError):
             pass
-        llm = Llama(**kwargs)
+        try:
+            llm = Llama(**kwargs)
+        except Exception:
+            if "chat_handler" not in kwargs:
+                raise
+            kwargs.pop("chat_handler", None)  # retry text-only
+            llm = Llama(**kwargs)
         _local_llama = llm
         _local_llama_key = key
         _loaded_file = base
