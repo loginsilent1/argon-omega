@@ -168,6 +168,97 @@ jobs:
             on a phone, see setup_phone.sh in the repo.
           files: saathi-pal-pc.zip
 
+      - name: Prepare PocketPal-style edition APK sources
+        run: |
+          PYDIR=android/app/src/main/python
+          rm -f $PYDIR/app.py $PYDIR/models_catalog.py $PYDIR/download_models.py $PYDIR/buddy_commands.py $PYDIR/voice.py $PYDIR/language.py $PYDIR/nepali_date.py
+          cp saathi-pal-pocketpal/backend/server.py $PYDIR/app.py
+          cp saathi-pal-pocketpal/backend/models_catalog.py saathi-pal-pocketpal/backend/download_models.py saathi-pal-pocketpal/backend/buddy_commands.py saathi-pal-pocketpal/backend/voice.py saathi-pal-pocketpal/backend/language.py saathi-pal-pocketpal/backend/nepali_date.py $PYDIR/
+          rm -rf android/app/src/main/assets/chaquo/python/frontend
+          cp -r saathi-pal-pocketpal/frontend android/app/src/main/assets/chaquo/python/frontend
+          python3 - <<'PYEOF'
+          p = "android/app/src/main/python/app.py"
+          s = open(p, encoding="utf-8").read()
+          for old, new in [("#10a37f", "#dc143c"), ("#33503f", "#4d1626"), ("#9fe8c8", "#ff8fa3"), ("background:#141414", "background:#10131f"), ("background:#000000", "background:#0a0d18"), ("<title>Saathi Pal — offline AI chat</title>", "<title>Saathi Pal — PocketPal-style edition</title>")]:
+              s = s.replace(old, new).replace(old.upper(), new)
+          open(p, "w", encoding="utf-8").write(s)
+          print("edition app.py rebranded for the APK fallback page")
+          PYEOF
+          ls $PYDIR android/app/src/main/assets/chaquo/python/frontend
+
+      - name: Build PocketPal-style edition APK
+        run: |
+          cd android
+          gradle clean assembleDebug
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk saathi-pal-pocketpal.apk
+          ls -la saathi-pal-pocketpal.apk
+
+      - name: Print edition APK signing fingerprint
+        run: |
+          APK=saathi-pal-pocketpal.apk
+          SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner "$ANDROID_SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort | tail -1)
+          if [ -n "$SIGNER" ]; then
+            FP=$("$SIGNER" verify --print-certs "$APK" 2>/dev/null | grep -i "SHA-256" | head -1)
+            echo "::notice title=Edition APK signing::$FP"
+          fi
+
+      - name: Build PocketPal-style edition PC zip
+        run: |
+          ED=saathi-pal-pocketpal
+          rm -rf saathi-pal-pocketpal-edition dl
+          mkdir -p saathi-pal-pocketpal-edition/backend/models saathi-pal-pocketpal-edition/backend/bin/windows saathi-pal-pocketpal-edition/backend/bin/linux saathi-pal-pocketpal-edition/backend/bin/macos
+          cp -r $ED/frontend saathi-pal-pocketpal-edition/frontend
+          cp $ED/backend/server.py $ED/backend/models_catalog.py $ED/backend/download_models.py $ED/backend/buddy_commands.py $ED/backend/voice.py $ED/backend/language.py $ED/backend/nepali_date.py $ED/backend/requirements.txt saathi-pal-pocketpal-edition/backend/
+          cp -r $ED/backend/kbdata $ED/backend/assets saathi-pal-pocketpal-edition/backend/
+          cp $ED/start.sh $ED/start.bat $ED/setup.sh $ED/README.md saathi-pal-pocketpal-edition/
+          touch saathi-pal-pocketpal-edition/backend/models/.gitkeep
+          LLAMA_TAG=b13866
+          BASE="https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG"
+          mkdir -p dl/win dl/linux dl/macos
+          curl -fsSL -o dl/win.zip "$BASE/llama-$LLAMA_TAG-bin-win-cpu-x64.zip"
+          unzip -q dl/win.zip -d dl/win
+          SRV=$(find dl/win -name 'llama-server.exe' -type f | head -1)
+          cp "$SRV" saathi-pal-pocketpal-edition/backend/bin/windows/
+          find "$(dirname "$SRV")" -maxdepth 1 -name '*.dll' -exec cp {} saathi-pal-pocketpal-edition/backend/bin/windows/ \;
+          curl -fsSL -o dl/linux.tar.gz "$BASE/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz"
+          tar xzf dl/linux.tar.gz -C dl/linux
+          SRV=$(find dl/linux -name 'llama-server' -type f | head -1)
+          cp "$SRV" saathi-pal-pocketpal-edition/backend/bin/linux/
+          find "$(dirname "$SRV")" -maxdepth 1 -name '*.so' -exec cp {} saathi-pal-pocketpal-edition/backend/bin/linux/ \;
+          curl -fsSL -o dl/macos.tar.gz "$BASE/llama-$LLAMA_TAG-bin-macos-arm64.tar.gz"
+          tar xzf dl/macos.tar.gz -C dl/macos
+          SRV=$(find dl/macos -name 'llama-server' -type f | head -1)
+          cp "$SRV" saathi-pal-pocketpal-edition/backend/bin/macos/
+          find "$(dirname "$SRV")" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' \) -exec cp {} saathi-pal-pocketpal-edition/backend/bin/macos/ \;
+          chmod +x saathi-pal-pocketpal-edition/backend/bin/linux/llama-server saathi-pal-pocketpal-edition/backend/bin/macos/llama-server
+          rm -rf dl
+          test -f saathi-pal-pocketpal-edition/frontend/index.html
+          test -f saathi-pal-pocketpal-edition/frontend/app.js
+          test -f saathi-pal-pocketpal-edition/frontend/styles.css
+          test -f saathi-pal-pocketpal-edition/backend/server.py
+          test -f saathi-pal-pocketpal-edition/backend/bin/windows/llama-server.exe
+          test -f saathi-pal-pocketpal-edition/backend/bin/linux/llama-server
+          test -f saathi-pal-pocketpal-edition/backend/bin/macos/llama-server
+          grep -q "PocketPal-style edition" saathi-pal-pocketpal-edition/frontend/index.html
+          ls -la saathi-pal-pocketpal-edition/backend/bin/windows saathi-pal-pocketpal-edition/backend/bin/linux saathi-pal-pocketpal-edition/backend/bin/macos
+          zip -qr saathi-pal-pocketpal-pc.zip saathi-pal-pocketpal-edition
+          ls -la saathi-pal-pocketpal-pc.zip
+
+      - name: Publish PocketPal-style edition to the rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: edition-latest
+          name: Saathi Pal PocketPal-style edition (latest build)
+          prerelease: true
+          body: |
+            PocketPal-style edition of Saathi Pal (the repo's saathi-pal-pocketpal/ folder: frontend/ + backend/), rebuilt automatically on every push.
+            APK: saathi-pal-pocketpal.apk — same app id and signing key as the original Saathi Pal APK, so installing it updates/replaces the original app (and vice versa).
+            PC zip: saathi-pal-pocketpal-pc.zip — unzip, run start.bat (Windows) or ./start.sh (Mac/Linux), then open http://127.0.0.1:8080. The llama.cpp engine is bundled under backend/bin/<platform>/, so there is no engine install step; download a model from the in-app Models page.
+          files: |
+            saathi-pal-pocketpal.apk
+            saathi-pal-pocketpal-pc.zip
+
       - name: Inspect APK contents (engine bundling check)
         if: always()
         run: |

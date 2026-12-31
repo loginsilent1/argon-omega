@@ -2345,5 +2345,41 @@ class EngineBundled43Test(unittest.TestCase):
         self.assertIn("saathi-pal/bin/macos", wf)
 
 
+
+class EditionPackaging46Test(unittest.TestCase):
+    """Task #46: CI publishes easy-access APK + PC zip for the
+    PocketPal-style edition to the rolling edition-latest release."""
+
+    def _read_rel(self, rel):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), rel)
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_workflow_publishes_edition_release(self):
+        wf = self._read_rel(".github/workflows/build-apk.yml")
+        self.assertIn("tag_name: edition-latest", wf)
+        self.assertIn("saathi-pal-pocketpal.apk", wf)
+        self.assertIn("saathi-pal-pocketpal-pc.zip", wf)
+
+    def test_edition_apk_built_from_backend_server(self):
+        wf = self._read_rel(".github/workflows/build-apk.yml")
+        self.assertIn("Build PocketPal-style edition APK", wf)
+        self.assertIn("saathi-pal-pocketpal/backend/server.py", wf)
+        self.assertIn("edition app.py rebranded", wf)
+
+    def test_edition_zip_bundles_frontend_and_engines(self):
+        wf = self._read_rel(".github/workflows/build-apk.yml")
+        self.assertIn("Build PocketPal-style edition PC zip", wf)
+        self.assertIn("saathi-pal-pocketpal-edition/backend/bin/windows/llama-server.exe", wf)
+        self.assertIn("test -f saathi-pal-pocketpal-edition/frontend/index.html", wf)
+
+    def test_readmes_link_edition_downloads(self):
+        for rel in ["README.md", "saathi-pal-pocketpal/README.md"]:
+            self.assertIn("releases/download/edition-latest/saathi-pal-pocketpal.apk",
+                          self._read_rel(rel), rel)
+            self.assertIn("releases/download/edition-latest/saathi-pal-pocketpal-pc.zip",
+                          self._read_rel(rel), rel)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

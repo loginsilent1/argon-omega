@@ -41,6 +41,14 @@ mode. Only the page *serving* changed: pages now come from
 from `/static/`. If the frontend folder is missing, the server falls back
 to the built-in copy of the page kept inside `server.py`.
 
+## Downloads (ready-built)
+
+Rebuilt automatically on every push and published to the rolling
+`edition-latest` release:
+
+- [PocketPal-style edition APK](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal.apk) (Android, arm64) — same app id + signing key as the original Saathi Pal APK, so it installs as an update/replacement.
+- [PocketPal-style edition PC zip](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal-pc.zip) (Windows/Linux/macOS, engine bundled under `backend/bin/<platform>/`).
+
 ## Run
 
 ```bash
