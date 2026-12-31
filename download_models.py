@@ -113,16 +113,31 @@ def download_file(url: str, dest: str, progress=None, chunk: int = 256 * 1024,
 
 def download_model(entry: dict, dest_dir: str = DEFAULT_DIR, progress=None, mirror: str | None = None,
                    headers: dict | None = None) -> str:
-    url = entry["url"]
-    if mirror:
-        url = url.replace("https://huggingface.co", mirror.rstrip("/"), 1)
+    """Download the entry's GGUF (skipping it when already present), plus
+    its vision projector companion (``mmproj``/``mmproj_url``) when the
+    entry has one — PocketPal-style VL models need both files to see
+    photos, so one tap in the app fetches the pair."""
+    def _url(u):
+        return u.replace("https://huggingface.co", mirror.rstrip("/"), 1) if mirror else u
+
     dest = os.path.join(dest_dir, entry["file"])
     if os.path.isfile(dest) and os.path.getsize(dest) > 50_000_000:
+        base = os.path.getsize(dest)
         if progress:
-            size = os.path.getsize(dest)
-            progress(size, size)
-        return dest
-    return download_file(url, dest, progress=progress, headers=headers)
+            progress(base, base)
+    else:
+        download_file(_url(entry["url"]), dest, progress=progress, headers=headers)
+        base = os.path.getsize(dest)
+
+    mm_file, mm_url = entry.get("mmproj"), entry.get("mmproj_url")
+    if mm_file and mm_url:
+        mm_dest = os.path.join(dest_dir, mm_file)
+        if not (os.path.isfile(mm_dest) and os.path.getsize(mm_dest) > 5_000_000):
+            def _prog(done, total, _b=base):
+                if progress:
+                    progress(_b + done, (_b + total) if total else 0)
+            download_file(_url(mm_url), mm_dest, progress=_prog, headers=headers)
+    return dest
 
 
 def _resolve_entry(args) -> dict:
@@ -157,7 +172,10 @@ def main(argv=None) -> int:
 
     entry = _resolve_entry(args)
     dest = os.path.join(args.dir, entry["file"])
-    if os.path.isfile(dest) and os.path.getsize(dest) > 50_000_000:
+    mm_dest = os.path.join(args.dir, entry["mmproj"]) if entry.get("mmproj") else None
+    mm_missing = bool(entry.get("mmproj")) and not (
+        mm_dest and os.path.isfile(mm_dest) and os.path.getsize(mm_dest) > 5_000_000)
+    if os.path.isfile(dest) and os.path.getsize(dest) > 50_000_000 and not mm_missing:
         print(f"already downloaded: {dest} ({os.path.getsize(dest)/1e6:.0f} MB)")
         return 0
 
@@ -185,6 +203,8 @@ def main(argv=None) -> int:
         print("  python3 download_models.py --mirror https://hf-mirror.com")
         return 1
     print(f"\ndone: {path} ({os.path.getsize(path)/1e6:.0f} MB)")
+    if entry.get("mmproj"):
+        print(f"vision projector: {os.path.join(args.dir, entry['mmproj'])}")
     print("run the chatbot with:  python3 app.py")
     return 0
 

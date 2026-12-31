@@ -24,8 +24,10 @@ from __future__ import annotations
 import ast
 import atexit
 import datetime
+import base64
 import gc
 import gzip
+import io
 import json
 import operator
 import os
@@ -41,6 +43,8 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from models_catalog import MODELS, detect_ram_mb, fits_ram, get_model, recommend, win_phys_ram_mb
@@ -825,6 +829,7 @@ def _clean_reply(text: str) -> str:
 # ------------------------------------------------------------- llama.cpp --
 _llama_proc: subprocess.Popen | None = None
 _loaded_file: str | None = None       # basename currently served by :8081
+_loaded_mmproj: str | None = None      # mmproj currently served (vision)
 _selected_file: str | None = None     # user-chosen basename (None = auto)
 _llama_lock = threading.Lock()
 _local_llama = None            # llama_cpp.Llama instance (in-process engine)
@@ -877,6 +882,13 @@ def _history_conn() -> sqlite3.Connection:
         "  prompts TEXT DEFAULT '[]', color TEXT DEFAULT 'grey',"
         "  talents TEXT DEFAULT '{}', gen TEXT,"
         "  created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS pal_docs ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  pal_id INTEGER NOT NULL REFERENCES pals(id) ON DELETE CASCADE,"
+        "  name TEXT DEFAULT '', chunks TEXT NOT NULL DEFAULT '[]',"
+        "  chars INTEGER NOT NULL DEFAULT 0,"
+        "  created_at REAL NOT NULL);"
+        "CREATE INDEX IF NOT EXISTS idx_pal_docs_pal ON pal_docs(pal_id, id);"
     )
     # seed one example pal on first run (PocketPal-style "Pip")
     if conn.execute("SELECT COUNT(*) FROM pals").fetchone()[0] == 0:
@@ -1051,6 +1063,271 @@ def delete_pal(pal_id) -> bool:
         return cur.rowcount > 0
     finally:
         conn.close()
+
+
+
+# ------------------------------------------------------------- pal knowledge --
+# PocketPal-style "Pal Knowledge": documents attached to a pal (PDF, Word,
+# txt, markdown). Text is extracted and chunked into the local DB; at chat
+# time the chunks most relevant to the prompt join the pal's system context.
+
+_PAL_DOC_MAX_CHARS = 1_000_000      # extracted text cap per document
+_PAL_DOC_MAX_TOTAL = 2_000_000      # total chunk chars stored per pal
+_PAL_DOC_MAX_COUNT = 30
+_PAL_DOC_CHUNK = 1200
+_KNOWLEDGE_STOP = {
+    "the", "and", "for", "what", "when", "where", "which", "with", "this",
+    "that", "from", "have", "does", "about", "would", "there", "their",
+    "them", "then", "than", "into", "your", "you", "are", "was", "were",
+    "been", "being", "tell", "please", "explain", "describe",
+}
+
+
+def _pdf_unescape(s: bytes) -> str:
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == 0x5C and i + 1 < len(s):  # backslash escapes
+            n = s[i + 1]
+            mapping = {ord("n"): 10, ord("r"): 13, ord("t"): 9,
+                       ord("b"): 8, ord("f"): 12}
+            if n in mapping:
+                out.append(mapping[n]); i += 2; continue
+            if 0x30 <= n <= 0x37:  # up to 3 octal digits
+                j = i + 1; val = 0; cnt = 0
+                while j < len(s) and cnt < 3 and 0x30 <= s[j] <= 0x37:
+                    val = val * 8 + (s[j] - 0x30); j += 1; cnt += 1
+                out.append(val & 0xFF); i = j; continue
+            out.append(n); i += 2; continue
+        out.append(c); i += 1
+    return bytes(out).decode("latin-1", "replace")
+
+
+def _extract_pdf_text(raw: bytes) -> str:
+    """Minimal stdlib PDF text extraction: decompress FlateDecode streams
+    and pull (..) Tj / [..] TJ strings. Handles typical exported PDFs;
+    scanned/image-only PDFs yield little or nothing (caller explains)."""
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError("PDF is too large (max about 8 MB).")
+    texts = []
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", raw, re.S):
+        data = m.group(1)
+        try:
+            data = zlib.decompress(data)
+        except Exception:
+            pass  # uncompressed stream: use as-is
+        if b"Tj" not in data and b"TJ" not in data:
+            continue
+        page_texts = []
+        for sm in re.finditer(rb"\((?:\\.|[^()\\])*\)\s*(?:Tj|'|\")", data, re.S):
+            inner = sm.group(0)
+            page_texts.append(_pdf_unescape(inner[inner.find(b"(") + 1: inner.rfind(b")")]))
+        for am in re.finditer(rb"\[((?:\\.|[^[\]\\])*)\]\s*TJ", data, re.S):
+            parts = [_pdf_unescape(p[1:-1]) for p in
+                     re.findall(rb"\((?:\\.|[^()\\])*\)", am.group(1), re.S)]
+            if parts:
+                page_texts.append("".join(parts))
+        if page_texts:
+            texts.append(" ".join(page_texts))
+        if len(texts) > 300:
+            break
+    return "\n\n".join(texts).strip()
+
+
+def _extract_docx_text(raw: bytes) -> str:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        xml = zf.read("word/document.xml").decode("utf-8", "replace")
+    except Exception as exc:
+        raise ValueError(f"could not read that Word document ({exc}).") from exc
+    xml = re.sub(r"</w:p>", "\n", xml)
+    xml = re.sub(r"<[^>]+>", "", xml)
+
+    def _ent(m):
+        g = m.group(1)
+        try:
+            if g.startswith(("#x", "#X")):
+                return chr(int(g[2:], 16))
+            if g.startswith("#"):
+                return chr(int(g[1:], 10))
+        except (ValueError, OverflowError):
+            return ""
+        return {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}.get(g, "")
+
+    return re.sub(r"&(#?[A-Za-z0-9]+);", _ent, xml).strip()
+
+
+def _extract_doc_text(name: str, raw: bytes) -> str:
+    """Text from an uploaded document (pdf/docx/txt/md), user-facing errors."""
+    lower = (name or "").lower()
+    if lower.endswith(".pdf"):
+        text = _extract_pdf_text(raw)
+        if not text:
+            raise ValueError("No readable text found in that PDF (it may be "
+                             "scanned images). Try a text-based PDF, or a "
+                             ".docx/.txt file instead.")
+        return text
+    if lower.endswith(".docx"):
+        text = _extract_docx_text(raw)
+        if not text:
+            raise ValueError("No readable text found in that document.")
+        return text
+    if lower.endswith((".txt", ".md", ".markdown", ".text")) or b"\x00" not in raw[:4096]:
+        for enc in ("utf-8-sig", "utf-16", "latin-1"):
+            try:
+                return raw.decode(enc)
+            except (UnicodeDecodeError, UnicodeError):
+                continue
+        return raw.decode("latin-1", "replace")
+    raise ValueError("Only PDF, Word (.docx), .txt and .md files are supported.")
+
+
+def _chunk_text(text: str, size: int = _PAL_DOC_CHUNK) -> list[str]:
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text or "") if p.strip()]
+    chunks: list[str] = []
+    cur = ""
+    for para in paras:
+        while len(para) > size:  # hard-split overlong paragraphs, small overlap
+            if cur:
+                chunks.append(cur); cur = ""
+            chunks.append(para[:size])
+            para = para[size - 150:]
+        if cur and len(cur) + len(para) + 2 > size:
+            chunks.append(cur); cur = para
+        else:
+            cur = (cur + "\n\n" + para) if cur else para
+    if cur:
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()]
+
+
+def add_pal_doc(pal_id, name: str, text: str) -> dict:
+    pid = _coerce_chat_id(pal_id)
+    if pid is None or get_pal(pid) is None:
+        raise ValueError("pal not found")
+    text = (text or "").strip()
+    if len(text) > _PAL_DOC_MAX_CHARS:
+        text = text[:_PAL_DOC_MAX_CHARS]
+    if not text:
+        raise ValueError("no readable text in that file")
+    chunks = _chunk_text(text)
+    if not chunks:
+        raise ValueError("no readable text in that file")
+    total_chars = sum(len(c) for c in chunks)
+    conn = _history_conn()
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM pal_docs WHERE pal_id=?", (pid,)).fetchone()[0]
+        used = conn.execute("SELECT COALESCE(SUM(chars),0) FROM pal_docs WHERE pal_id=?",
+                            (pid,)).fetchone()[0]
+        if n >= _PAL_DOC_MAX_COUNT:
+            raise ValueError(f"this pal already has {_PAL_DOC_MAX_COUNT} files — delete one first")
+        if used + total_chars > _PAL_DOC_MAX_TOTAL:
+            raise ValueError("this pal's knowledge store is full (about 2 MB of "
+                             "text) — delete a file first")
+        cur = conn.execute(
+            "INSERT INTO pal_docs (pal_id, name, chunks, chars, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (pid, str(name or "document")[:120], json.dumps(chunks), total_chars, time.time()))
+        conn.commit()
+        doc_id = int(cur.lastrowid)
+    finally:
+        conn.close()
+    return {"id": doc_id, "pal_id": pid, "name": str(name or "document")[:120],
+            "chars": total_chars, "chunks": len(chunks)}
+
+
+def list_pal_docs(pal_id) -> list[dict]:
+    pid = _coerce_chat_id(pal_id)
+    if pid is None:
+        return []
+    conn = _history_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, pal_id, name, chunks, chars, created_at FROM pal_docs"
+            " WHERE pal_id=? ORDER BY id", (pid,)).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        try:
+            nch = len(json.loads(r["chunks"] or "[]"))
+        except Exception:
+            nch = 0
+        out.append({"id": r["id"], "pal_id": r["pal_id"], "name": r["name"] or "",
+                    "chars": r["chars"] or 0, "chunks": nch,
+                    "created_at": r["created_at"]})
+    return out
+
+
+def delete_pal_doc(pal_id, doc_id) -> bool:
+    pid, did = _coerce_chat_id(pal_id), _coerce_chat_id(doc_id)
+    if pid is None or did is None:
+        return False
+    conn = _history_conn()
+    try:
+        cur = conn.execute("DELETE FROM pal_docs WHERE pal_id=? AND id=?", (pid, did))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _pal_docs_count() -> int:
+    try:
+        conn = _history_conn()
+        try:
+            return int(conn.execute("SELECT COUNT(*) FROM pal_docs").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def _pal_knowledge_context(pal, prompt: str) -> str:
+    """Best-matching knowledge chunks for this prompt (empty if none hit)."""
+    if not pal or not (prompt or "").strip():
+        return ""
+    pid = _coerce_chat_id(pal.get("id"))
+    if pid is None:
+        return ""
+    qtokens = {t for t in re.findall(r"[a-z0-9']{3,}", prompt.lower())
+               if t not in _KNOWLEDGE_STOP}
+    if not qtokens:
+        return ""
+    conn = _history_conn()
+    try:
+        rows = conn.execute("SELECT name, chunks FROM pal_docs WHERE pal_id=?",
+                            (pid,)).fetchall()
+    finally:
+        conn.close()
+    scored = []
+    for r in rows:
+        try:
+            chunks = json.loads(r["chunks"] or "[]")
+        except Exception:
+            continue
+        for ch in chunks:
+            if not isinstance(ch, str):
+                continue
+            low = ch.lower()
+            score = sum(1 for t in qtokens if t in low)
+            if score:
+                scored.append((score, ch))
+    if not scored:
+        return ""
+    scored.sort(key=lambda x: -x[0])
+    picked, total = [], 0
+    for _score, ch in scored[:3]:
+        if total + len(ch) > 3000 and picked:
+            break
+        picked.append(ch); total += len(ch)
+    body = "\n---\n".join(picked)
+    return ("\n\nKnowledge files attached to this pal — the most relevant"
+            " excerpts found for this question:\n" + body +
+            "\nUse these excerpts when they answer the question. If they "
+            "don't cover it, rely on your own knowledge; don't mention the "
+            "excerpts unless asked.")
 
 
 def _resolve_pal(pal_id) -> dict | None:
@@ -1679,9 +1956,14 @@ def _engine_kind(has_local=None, has_binary=None) -> str:
 
 def _local_llama_instance(base: str, path: str):
     """Load (once) the GGUF into this process via llama.cpp — the
-    PocketPal way: engine and app in one process, no server binary."""
+    PocketPal way: engine and app in one process, no server binary.
+    When a vision projector (mmproj) sits next to the model, the
+    instance gets a multimodal chat handler so photos work too."""
     global _local_llama, _local_llama_key, _loaded_file
+    mmproj = _find_mmproj(path)
     key = (base, int(SETTINGS["ctx"]), bool(SETTINGS["mmap"]))
+    if mmproj:
+        key = key + (mmproj,)
     with _local_llama_lock:
         if _local_llama is not None and _local_llama_key == key:
             return _local_llama
@@ -1691,11 +1973,17 @@ def _local_llama_instance(base: str, path: str):
         _prepare_llama_cpp_lib()
         from llama_cpp import Llama
         threads = max(1, min(4, os.cpu_count() or 2))
+        kwargs = {"model_path": path, "n_ctx": key[1], "n_threads": threads,
+                  "use_mmap": key[2], "verbose": False}
+        handler = _vision_chat_handler(base, mmproj) if mmproj else None
+        if handler is not None:
+            kwargs["chat_handler"] = handler
         try:
-            llm = Llama(model_path=path, n_ctx=key[1], n_threads=threads,
-                        use_mmap=key[2], verbose=False)
+            llm = Llama(**kwargs)
         except TypeError:
-            llm = Llama(model_path=path, n_ctx=key[1], n_threads=threads, verbose=False)
+            kwargs.pop("chat_handler", None)
+            kwargs.pop("use_mmap", None)
+            llm = Llama(**kwargs)
         _local_llama = llm
         _local_llama_key = key
         _loaded_file = base
@@ -1708,7 +1996,7 @@ def _local_prompt(messages) -> str:
     return "\n".join(parts)
 
 
-def _local_create(llm, messages, stream: bool, pal, max_tokens):
+def _local_create(llm, messages, stream: bool, pal, max_tokens, image_ok: bool = False):
     gen = resolve_gen(pal)
     mt = max_tokens if max_tokens is not None else (gen["n_predict"] if gen["n_predict"] > 0 else 512)
     try:
@@ -1725,6 +2013,8 @@ def _local_create(llm, messages, stream: bool, pal, max_tokens):
     try:
         return llm.create_chat_completion(messages=messages, stream=stream, **kwargs)
     except TypeError:
+        if image_ok:
+            raise  # never flatten a photo message into a plain-text prompt
         return llm.create_completion(prompt=_local_prompt(messages), stream=stream, **kwargs)
 
 
@@ -1764,9 +2054,111 @@ def _installed_files() -> list[str]:
         return out
     for name in names:
         path = os.path.join(MODELS_DIR, name)
-        if name.lower().endswith(".gguf") and os.path.isfile(path) and os.path.getsize(path) > 50_000_000:
+        if name.lower().endswith(".gguf") and "mmproj" not in name.lower() and os.path.isfile(path) and os.path.getsize(path) > 50_000_000:
             out.append(name)
     return out
+
+
+
+def _is_mmproj_name(name: str) -> bool:
+    return "mmproj" in (name or "").lower()
+
+
+def _find_mmproj(model_path: str) -> str | None:
+    """Vision projector (.gguf) belonging to ``model_path``, if downloaded.
+
+    Catalog companions first (the entry's ``mmproj`` field), then any
+    mmproj file whose name clearly belongs to this model, then — when
+    exactly one projector exists on the device — that one."""
+    if not model_path:
+        return None
+    base = os.path.basename(model_path)
+    try:
+        names = sorted(os.listdir(MODELS_DIR))
+    except OSError:
+        return None
+    lowered = {}
+    for n in names:
+        if not (n.lower().endswith(".gguf") and _is_mmproj_name(n)):
+            continue
+        p = os.path.join(MODELS_DIR, n)
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 1_000_000:
+                lowered[n.lower()] = n
+        except OSError:
+            continue
+    entry = get_model(base)
+    if entry and entry.get("mmproj"):
+        hit = lowered.get(entry["mmproj"].lower())
+        if hit:
+            return os.path.join(MODELS_DIR, hit)
+    stem = os.path.splitext(base)[0].lower()
+    core = stem.rsplit("-", 1)[0] if "-" in stem else stem
+    for low, name in lowered.items():
+        cand = low.replace("mmproj", "", 1).strip("-_. ")
+        if cand and (cand.startswith(core) or core.startswith(cand[:12])
+                     or stem in low or cand in stem):
+            return os.path.join(MODELS_DIR, name)
+    if len(lowered) == 1:
+        return os.path.join(MODELS_DIR, next(iter(lowered.values())))
+    return None
+
+
+def _vision_chat_handler(model_base: str, mmproj_path: str):
+    """Best llama-cpp-python multimodal handler for this model family."""
+    try:
+        import llama_cpp.llama_chat_format as cf
+    except Exception:
+        return None
+    name = (model_base or "").lower()
+    mm = os.path.basename(mmproj_path or "").lower()
+
+    def _pick(*names):
+        for n in names:
+            cls = getattr(cf, n, None)
+            if cls is not None:
+                return cls
+        return None
+
+    cls = None
+    if "minicpm" in name or "minicpm" in mm:
+        cls = _pick("MiniCPMv26ChatHandler")
+    elif "moondream" in name or "moondream" in mm:
+        cls = _pick("MoondreamChatHandler")
+    elif "gemma-4" in name or "gemma4" in name:
+        cls = _pick("Gemma4ChatHandler", "MTMDChatHandler")
+    elif "qwen" in name and "vl" in name:
+        cls = _pick("Qwen25VLChatHandler", "MTMDChatHandler")
+    elif "llava" in name or "llava" in mm:
+        cls = _pick("Llava16ChatHandler" if ("1.6" in name or "-16" in name)
+                    else "Llava15ChatHandler")
+    if cls is None:
+        cls = _pick("MTMDChatHandler", "Llava15ChatHandler")
+    if cls is None:
+        return None
+    try:
+        return cls(clip_model_path=mmproj_path, verbose=False)
+    except TypeError:
+        try:
+            return cls(clip_model_path=mmproj_path)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _clean_image(value) -> str | None:
+    """Validate a chat image data URL (junk/oversized -> None)."""
+    if not isinstance(value, str) or not value.startswith("data:image/"):
+        return None
+    head, sep, payload = value.partition(",")
+    if not sep or ";base64" not in head or len(payload) > 3_400_000:
+        return None
+    try:
+        base64.b64decode(payload, validate=True)
+    except Exception:
+        return None
+    return value
 
 
 def _resolve_model_path() -> str | None:
@@ -1800,7 +2192,7 @@ def _llama_healthy() -> bool:
 
 
 def _stop_llama_locked() -> None:
-    global _llama_proc, _loaded_file, _local_llama, _local_llama_key
+    global _llama_proc, _loaded_file, _loaded_mmproj, _local_llama, _local_llama_key
     if _local_llama is not None:
         with _local_llama_lock:
             _local_llama = None
@@ -1817,6 +2209,7 @@ def _stop_llama_locked() -> None:
                 pass
     _llama_proc = None
     _loaded_file = None
+    _loaded_mmproj = None
 
 
 def stop_llama() -> None:
@@ -1831,7 +2224,7 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
     """Lazily boot llama-server with the resolved model. Returns
     (ok, model_basename, error_message). Sticky: never swaps models unless
     the user selected a different file."""
-    global _llama_proc, _loaded_file
+    global _llama_proc, _loaded_file, _loaded_mmproj
     with _llama_lock:
         path = _resolve_model_path()
         if not path:
@@ -1840,6 +2233,7 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
                 "python3 download_models.py --phone) to get the ~400 MB phone model."
             )
         base = os.path.basename(path)
+        mmproj = _find_mmproj(path)
         if _has_llama_cpp():
             # PocketPal-style: run llama.cpp in-process (same process as
             # the app) instead of spawning a llama-server binary.
@@ -1856,7 +2250,7 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
                         "pip install llama-cpp-python."
                     )
                 # fall through to the llama-server binary below
-        if _llama_proc is not None and _llama_proc.poll() is None and _loaded_file == base:
+        if _llama_proc is not None and _llama_proc.poll() is None and _loaded_file == base and _loaded_mmproj == mmproj:
             if _llama_healthy():
                 return True, base, None
         binary = _find_llama_bin()
@@ -1882,12 +2276,13 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
         if SETTINGS["gen"].get("jinja"):
             extra.append("--jinja")
         ctx = str(SETTINGS["ctx"])
+        mmproj_args = ["--mmproj", mmproj] if mmproj else []
         attempts = [
             [binary, "-m", path, "--host", "127.0.0.1", "--port", "8081",
              "--ctx-size", ctx, "-np", "1", "--threads", threads,
-             "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--no-warmup"] + extra,
+             "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--no-warmup"] + mmproj_args + extra,
             [binary, "-m", path, "--host", "127.0.0.1", "--port", "8081",
-             "--ctx-size", ctx, "-np", "1", "--threads", threads, "--no-warmup"] + extra,
+             "--ctx-size", ctx, "-np", "1", "--threads", threads, "--no-warmup"] + mmproj_args + extra,
         ]
         for cmd in attempts:
             try:
@@ -1902,6 +2297,7 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
                     break
                 if _llama_healthy():
                     _loaded_file = base
+                    _loaded_mmproj = mmproj
                     return True, base, None
                 time.sleep(0.5)
             _stop_llama_locked()
@@ -1916,13 +2312,20 @@ def _strip_think(text: str) -> str:
 
 
 def _messages(prompt: str, chat_id: int | None = None,
-              pal: dict | None = None) -> list[dict]:
+              pal: dict | None = None, image=None) -> list[dict]:
     pal_system = (pal.get("system_prompt") or "").strip() if pal else ""
     system = pal_system or SYSTEM_PROMPT
     ctx = personal_context_text()
     if ctx:
         system += ("\n\nPersonal facts about the user (saved privately on this "
                    f"device — use them when relevant):\n{ctx}")
+    if pal:
+        try:
+            _know = _pal_knowledge_context(pal, prompt)
+        except Exception:
+            _know = ""
+        if _know:
+            system += _know
     msgs = [{"role": "system", "content": system}]
     if chat_id is not None:
         try:
@@ -1935,7 +2338,14 @@ def _messages(prompt: str, chat_id: int | None = None,
     for turn in turns:
         msgs.append({"role": "user", "content": turn["user"][:800]})
         msgs.append({"role": "assistant", "content": turn["ai"][:800]})
-    msgs.append({"role": "user", "content": (prompt or "")[:2000]})
+    _text = (prompt or "")[:2000]
+    if image:
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": _text},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]})
+    else:
+        msgs.append({"role": "user", "content": _text})
     return msgs
 
 
@@ -2000,10 +2410,10 @@ def _remember(user: str, ai: str, chat_id: int | None = None, source: str | None
 
 
 def _payload(prompt: str, stream: bool, chat_id: int | None = None,
-             pal: dict | None = None, max_tokens=None) -> bytes:
+             pal: dict | None = None, max_tokens=None, image=None) -> bytes:
     gen = resolve_gen(pal)
     body = {
-        "messages": _messages(prompt, chat_id, pal),
+        "messages": _messages(prompt, chat_id, pal, image),
         "temperature": gen["temperature"],
         "top_k": gen["top_k"],
         "top_p": gen["top_p"],
@@ -2036,15 +2446,15 @@ def _payload(prompt: str, stream: bool, chat_id: int | None = None,
 
 
 def ask_model(prompt: str, chat_id: int | None = None,
-              pal: dict | None = None, max_tokens=None) -> str:
+              pal: dict | None = None, max_tokens=None, image=None) -> str:
     if _local_llama is not None:
         path = _resolve_model_path()
         if path:
             llm = _local_llama_instance(os.path.basename(path), path)
             with _local_gen_lock:
-                out = _local_create(llm, _messages(prompt, chat_id, pal), False, pal, max_tokens)
+                out = _local_create(llm, _messages(prompt, chat_id, pal, image), False, pal, max_tokens, image_ok=bool(image))
             return _clean_reply(out["choices"][0]["message"]["content"])
-    req = urllib.request.Request(LLAMA_URL, data=_payload(prompt, False, chat_id, pal, max_tokens),
+    req = urllib.request.Request(LLAMA_URL, data=_payload(prompt, False, chat_id, pal, max_tokens, image),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=300) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -2052,14 +2462,14 @@ def ask_model(prompt: str, chat_id: int | None = None,
 
 
 def stream_model(prompt: str, chat_id: int | None = None, pal: dict | None = None,
-                 max_tokens=None):
+                 max_tokens=None, image=None):
     """Yield token strings from the active engine's stream."""
     if _local_llama is not None:
         path = _resolve_model_path()
         if path:
             llm = _local_llama_instance(os.path.basename(path), path)
             with _local_gen_lock:
-                out = _local_create(llm, _messages(prompt, chat_id, pal), True, pal, max_tokens)
+                out = _local_create(llm, _messages(prompt, chat_id, pal, image), True, pal, max_tokens, image_ok=bool(image))
                 for chunk in out:
                     try:
                         delta = chunk["choices"][0].get("delta", {}).get("content")
@@ -2068,7 +2478,7 @@ def stream_model(prompt: str, chat_id: int | None = None, pal: dict | None = Non
                     if delta:
                         yield delta
             return
-    req = urllib.request.Request(LLAMA_URL, data=_payload(prompt, True, chat_id, pal, max_tokens),
+    req = urllib.request.Request(LLAMA_URL, data=_payload(prompt, True, chat_id, pal, max_tokens, image),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
@@ -2087,7 +2497,7 @@ def stream_model(prompt: str, chat_id: int | None = None, pal: dict | None = Non
 
 
 def answer(prompt: str, chat_id: int | None = None, regen_mid=None,
-           pal_id=None, think=None, max_tokens=None) -> dict:
+           pal_id=None, think=None, max_tokens=None, image=None) -> dict:
     chat_id = _coerce_chat_id(chat_id)
     pal = _resolve_pal(pal_id)
     talents = resolve_talents(pal)
@@ -2095,27 +2505,38 @@ def answer(prompt: str, chat_id: int | None = None, regen_mid=None,
                          if think is None else bool(think))
     t0 = time.perf_counter()
     clean = (prompt or "").strip()
-    if not clean:
+    _raw_image = image
+    image = _clean_image(image)
+    if _raw_image and not image:
+        _bad_msg = ("That image couldn't be read — it may be too large or in an "
+                    "unsupported format. Try a smaller JPG or PNG photo.")
+        _persist_turn(chat_id, clean or "(photo)", _bad_msg, "vision",
+                      stats={"ms": 0.0, "ttft_ms": 0.0})
+        return {"reply": _bad_msg, "source": "vision", "chat_id": chat_id,
+                "ms": 0.0, "model": None}
+    if image and not clean:
+        clean = "Describe this image."
+    if not clean and not image:
         return {"reply": "Type a message first.", "source": "instant", "ms": 0.0,
                 "model": None, "chat_id": chat_id}
     regen_id = _regen_take(chat_id, regen_mid)
 
     def _st() -> dict:
         return _now_stats(t0)
-
     # False-premise corrections win over everything (even memory saving).
-    premise = _premise_correction_reply(clean)
+    # Photos always go to the model — the instant routes can't see them.
+    premise = _premise_correction_reply(clean) if not image else None
     if premise is not None:
         _persist_turn(chat_id, clean, premise, "Premise check", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
         return {"reply": premise, "source": "Premise check", "chat_id": chat_id,
                 "ms": round((time.perf_counter() - t0) * 1000, 2), "model": None}
-    personal = _try_personal_command(clean)
+    personal = _try_personal_command(clean) if not image else None
     if personal is not None:
         reply, source = personal
         _persist_turn(chat_id, clean, reply, source, skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
         return {"reply": reply, "source": source, "chat_id": chat_id,
                 "ms": round((time.perf_counter() - t0) * 1000, 2), "model": None}
-    instant = instant_reply(clean, talents)
+    instant = instant_reply(clean, talents) if not image else None
     if instant is not None:
         reply, source = instant
         _persist_turn(chat_id, clean, reply, source, skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
@@ -2127,7 +2548,13 @@ def answer(prompt: str, chat_id: int | None = None, regen_mid=None,
         return {"reply": error, "source": "no-model", "chat_id": chat_id,
                 "ms": round((time.perf_counter() - t0) * 1000, 2), "model": model_file}
     try:
-        reply = ask_model(clean, chat_id, pal, max_tokens)
+        if image:
+            try:
+                reply = ask_model(clean, chat_id, pal, max_tokens, image=image)
+            except TypeError:
+                reply = ask_model(clean, chat_id, pal, max_tokens)
+        else:
+            reply = ask_model(clean, chat_id, pal, max_tokens)
     except Exception as exc:
         err_reply = f"Model error: {exc}"
         _persist_turn(chat_id, clean, err_reply, "model-error", skip_user=regen_id is not None, restore_id=regen_id, stats=_st())
@@ -2142,7 +2569,7 @@ def answer(prompt: str, chat_id: int | None = None, regen_mid=None,
 
 
 def stream_answer(prompt: str, chat_id: int | None = None, regen_mid=None,
-                  pal_id=None, think=None, max_tokens=None):
+                  pal_id=None, think=None, max_tokens=None, image=None):
     """SSE events: token... then done. Instant replies never touch llama."""
     chat_id = _coerce_chat_id(chat_id)
     pal = _resolve_pal(pal_id)
@@ -2157,9 +2584,23 @@ def stream_answer(prompt: str, chat_id: int | None = None, regen_mid=None,
         return _rich or _now_stats(t0)
 
     clean = (prompt or "").strip()
+    _raw_image = image
+    image = _clean_image(image)
+    if image and not clean:
+        clean = "Describe this image."
     # Same order as answer(): premise -> personal -> instant. No model boot.
+    # (Photos skip the instant routes entirely and go to the model.)
+    if _raw_image and not image:
+        _bad_msg = ("That image couldn't be read — it may be too large or in an "
+               "unsupported format. Try a smaller JPG or PNG photo.")
+        _stats = _st()
+        _persist_turn(chat_id, clean or "(photo)", _bad_msg, "vision", skip_user=regen_id is not None, restore_id=regen_id, stats=_stats)
+        yield {"type": "token", "token": _bad_msg}
+        yield {"type": "done", "reply": _bad_msg, "source": "vision", "model": None,
+               "chat_id": chat_id, "ms": round((time.perf_counter() - t0) * 1000, 2), "stats": _stats}
+        return
     routed = None
-    if clean:
+    if clean and not image:
         premise = _premise_correction_reply(clean)
         if premise is not None:
             routed = (premise, "Premise check")
@@ -2185,7 +2626,14 @@ def stream_answer(prompt: str, chat_id: int | None = None, regen_mid=None,
     first_ts = None
     last_ts = None
     try:
-        for token in stream_model(clean, chat_id, pal, max_tokens):
+        if image:
+            try:
+                _tokens = stream_model(clean, chat_id, pal, max_tokens, image=image)
+            except TypeError:
+                _tokens = stream_model(clean, chat_id, pal, max_tokens)
+        else:
+            _tokens = stream_model(clean, chat_id, pal, max_tokens)
+        for token in _tokens:
             now = time.perf_counter()
             if first_ts is None:
                 first_ts = now
@@ -2204,7 +2652,13 @@ def stream_answer(prompt: str, chat_id: int | None = None, regen_mid=None,
     _ttft_s = (first_ts - t0) if first_ts else 0.0
     _gen_s = (last_ts - first_ts) if (first_ts and last_ts and last_ts > first_ts) else 0.0
     try:
-        _prompt_chars = sum(len(str(m.get("content", ""))) for m in _messages(clean, chat_id, pal))
+        _prompt_chars = len(clean)
+        for _m in _messages(clean, chat_id, pal):
+            _c = _m.get("content", "")
+            if isinstance(_c, str):
+                _prompt_chars += len(_c)
+            elif isinstance(_c, list):
+                _prompt_chars += sum(len(p.get("text", "")) for p in _c if isinstance(p, dict))
     except Exception:
         _prompt_chars = len(clean)
     _est_prompt_tok = max(1, _prompt_chars // 4)
@@ -2348,6 +2802,8 @@ def _models_view() -> list[dict]:
         entry["installed_mb"] = round(os.path.getsize(os.path.join(MODELS_DIR, hit)) / 1e6, 1) if hit else None
         entry["fits"] = fits_ram(m, ram)
         entry["recommended"] = (m["id"] == rec_id)
+        entry["vision"] = bool(entry.get("mmproj"))
+        entry["mmproj_installed"] = bool(entry.get("mmproj")) and (entry["mmproj"].lower() in installed)
         out.append(entry)
     for name in _installed_files():
         if get_model(name) is None:
@@ -2356,7 +2812,7 @@ def _models_view() -> list[dict]:
                         "min_ram_mb": 1024, "tag": "Custom", "note": "Downloaded outside the catalog.",
                         "installed": True,
                         "installed_mb": round(os.path.getsize(os.path.join(MODELS_DIR, name)) / 1e6, 1),
-                        "fits": True, "recommended": False})
+                        "fits": True, "recommended": False, "vision": False, "mmproj_installed": False})
     return out
 
 
@@ -2438,20 +2894,128 @@ def status_view() -> dict:
         "history_chats": stats["chats"],
         "history_messages": stats["messages"],
         "personal_memories": stats["memories"],
+        "knowledge_docs": _pal_docs_count(),
         "kb_facts": _kb_facts_count(),
         "uptime_s": int(time.time() - BOOT_TIME),
     }
 
 
-def _start_download(file_value: str, token: str = "") -> dict:
-    entry = get_model(file_value)
-    if entry is None:
-        return {"error": f"unknown model: {file_value}"}
+
+# ---------------------------------------------------------- Hugging Face --
+# PocketPal-style model browser: search any GGUF repo on HF and download
+# straight into MODELS_DIR (proxied server-side; the optional HF token,
+# if set, is sent only to huggingface.co).
+
+_HF_API = "https://huggingface.co/api/models"
+
+
+def _hf_clean_repo(repo) -> str | None:
+    """Validate an `owner/name` HF repo id (path-injection safe)."""
+    repo = str(repo or "").strip().strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return None
+    if ".." in repo:
+        return None
+    return repo
+
+
+def _hf_entry(repo, filename, size_mb=None, mmproj=None) -> dict | None:
+    """Download entry for one HF file, or None when anything is off-spec.
+
+    ``mmproj`` (optional) is a companion projector filename in the same
+    repo, fetched alongside the model like the catalog VL entries."""
+    repo = _hf_clean_repo(repo)
+    fname = os.path.basename(str(filename or ""))
+    if not repo or not fname.lower().endswith(".gguf") or fname in (".", ".."):
+        return None
+    base = "https://huggingface.co/{}/resolve/main/".format(repo)
+    entry = {
+        "id": "hf",
+        "file": fname,
+        "name": fname,
+        "url": base + urllib.parse.quote(fname),
+        "size_mb": size_mb if isinstance(size_mb, (int, float)) and size_mb > 0 else 0,
+        "min_ram_mb": 1024, "tag": "Hugging Face", "note": "",
+    }
+    mm = os.path.basename(str(mmproj or ""))
+    if mm and mm.lower().endswith(".gguf"):
+        entry["mmproj"] = mm
+        entry["mmproj_url"] = base + urllib.parse.quote(mm)
+    return entry
+
+
+def _hf_get_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "saathi-pal/1.0",
+                                                 "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def hf_search(query: str) -> dict:
+    q = str(query or "").strip()[:120]
+    params = urllib.parse.urlencode({
+        "search": q, "filter": "gguf", "sort": "downloads",
+        "direction": "-1", "limit": 24,
+    })
+    try:
+        data = _hf_get_json(_HF_API + "?" + params)
+    except Exception as exc:
+        return {"error": f"Hugging Face search failed: {exc}"}
+    out = []
+    for m in data if isinstance(data, list) else []:
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        out.append({
+            "id": m["id"],
+            "downloads": m.get("downloads") or 0,
+            "likes": m.get("likes") or 0,
+            "pipeline_tag": m.get("pipeline_tag") or "",
+            "gated": m.get("gated") or False,
+        })
+    return {"models": out}
+
+
+def hf_files(repo: str) -> dict:
+    repo = _hf_clean_repo(repo)
+    if not repo:
+        return {"error": "invalid repo id (expected owner/name)"}
+    try:
+        data = _hf_get_json(_HF_API + "/" + repo + "?blobs=true")
+    except Exception as exc:
+        return {"error": f"could not load {repo}: {exc}"}
+    files = []
+    siblings = (data or {}).get("siblings", []) if isinstance(data, dict) else []
+    for sib in siblings:
+        fname = sib.get("rfilename") or ""
+        if not fname.lower().endswith(".gguf") or "/" in fname:
+            continue
+        size = sib.get("size")
+        files.append({
+            "file": fname,
+            "size_mb": round(size / 1e6, 1) if isinstance(size, (int, float)) and size > 0 else None,
+            "mmproj": _is_mmproj_name(fname),
+        })
+    files.sort(key=lambda f: (f["mmproj"], f["size_mb"] or 0))
+    return {"repo": repo, "files": files[:60]}
+
+
+def _start_download(file_value: str, token: str = "", repo=None, size_mb=None, mmproj=None) -> dict:
+    if repo:
+        entry = _hf_entry(repo, file_value, size_mb, mmproj)
+        if entry is None:
+            return {"error": "invalid Hugging Face file"}
+    else:
+        entry = get_model(file_value)
+        if entry is None:
+            return {"error": f"unknown model: {file_value}"}
     with _download_lock:
         if _download_state["running"]:
             return {"error": "a download is already running", "state": dict(_download_state)}
+        total0 = (entry.get("size_mb") or 0) * 1_000_000
+        if entry.get("mmproj_size_mb"):
+            total0 += entry["mmproj_size_mb"] * 1_000_000
         _download_state.update({"running": True, "file": entry["file"], "done": 0,
-                                "total": entry["size_mb"] * 1_000_000, "error": None})
+                                "total": total0, "error": None})
 
     def _work():
         from download_models import download_model
@@ -2474,7 +3038,7 @@ def _start_download(file_value: str, token: str = "") -> dict:
                 _download_state["running"] = False
 
     threading.Thread(target=_work, daemon=True).start()
-    return {"started": entry["file"], "size_mb": entry["size_mb"]}
+    return {"started": entry["file"], "size_mb": entry.get("size_mb") or 0}
 
 
 def _pip_install_engine() -> tuple[int, str]:
@@ -2638,6 +3202,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .menu-btn:hover{color:#fff;background:#2c2c2c}
   .rename-input{flex:1;background:#111;color:#eee;border:1px solid #10a37f;border-radius:.4rem;padding:.3rem .45rem;font-size:.92rem;min-width:0}
   #micBtn.listening{background:#b91c1c;color:#fff;animation:micpulse 1s infinite}
+  #photoPreview{display:flex;align-items:center;gap:.5rem;padding:.4rem .2rem 0}
+  #photoPreview.hidden{display:none}
+  #photoPreview img{width:44px;height:44px;object-fit:cover;border-radius:.5rem;border:1px solid #3a3a3a}
+  .msg-photo{max-width:min(260px,85%);border-radius:.6rem;display:block;margin-bottom:.35rem}
+  .hf-row{display:flex;align-items:center;gap:.5rem;padding:.55rem .1rem;border-bottom:1px solid #262626}
+  .hf-row .hf-id{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hf-row .hf-file{font-size:.82rem;word-break:break-all}
+  .doc-row{display:flex;align-items:center;gap:.5rem;padding:.45rem .1rem;border-bottom:1px solid #262626}
   @keyframes micpulse{50%{opacity:.55}}
   .toast{position:fixed;left:50%;bottom:86px;transform:translateX(-50%);background:#111827;border:1px solid #10a37f;color:#eee;padding:.5rem .9rem;border-radius:.6rem;z-index:90;font-size:.88rem;opacity:0;pointer-events:none;transition:opacity .25s;max-width:90vw;text-align:center}
   .toast.show{opacity:1}
@@ -2962,17 +3534,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </main>
     <form id="composer">
       <textarea id="promptInput" rows="1" placeholder="Type your message here" autocomplete="off"></textarea>
+      <div id="photoPreview" class="hidden"><img id="photoThumb" alt=""><span id="photoName" class="muted"></span><button id="photoClear" type="button" class="ghost icon-btn" title="Remove photo" aria-label="Remove photo"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
       <div class="composer-row">
         <button id="attachBtn" type="button" class="composer-ico" title="Choose model"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button>
         <button id="palBtn" type="button" title="Choose a pal (persona)"><span class="pal-chev"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></span>Pal: None</button>
         <button id="thinkBtn" type="button" class="think-on" title="Include AI thinking in context"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9.9 15.5A2 2 0 0 0 8.5 14.1L2.4 12.5a.5.5 0 0 1 0-1L8.5 9.9A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0z"/><path d="M5 3v4M3 5h4"/><path d="M19 17v4M17 19h4"/></svg>Think</button>
         <span class="grow"></span>
+        <button id="photoBtn" type="button" class="composer-ico" title="Attach a photo (vision models)"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg></button>
         <button id="micBtn" type="button" class="mic-btn composer-ico" title="Voice input"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></button>
         <button id="voiceBtn" type="button" class="composer-ico" title="Hands-free voice conversation"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2"/></svg></button>
         <button id="sendBtn" type="submit" title="Send"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
       </div>
     </form>
     <input type="file" id="importFileInput" accept="application/json,.json" style="display:none">
+    <input type="file" id="photoInput" accept="image/*" style="display:none">
   </section>
 
   <section class="view hidden" id="view-personal">
@@ -3343,6 +3918,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 </main>
+<div class="backdrop hidden" id="hfSheet">
+  <div class="sheet">
+    <div class="sheet-head"><h3>Browse Hugging Face</h3><button type="button" class="ghost" id="hfClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <p class="muted">Search any GGUF model on Hugging Face and download it straight into Saathi Pal — the PocketPal way. When a vision (VL) repo has an mmproj projector next to the model, it downloads automatically too, so photo chat just works.</p>
+    <label class="lbl" for="hfQuery">Search models</label>
+    <div class="rowline"><input class="text-input grow" id="hfQuery" type="text" placeholder="e.g. qwen3 gguf" autocomplete="off"><button id="hfSearchBtn" type="button">Search</button></div>
+    <div id="hfResults" style="margin-top:.6rem"></div>
+    <div id="hfFilesWrap" class="hidden" style="margin-top:.8rem">
+      <div class="sheet-sec" id="hfFilesTitle">Files</div>
+      <div id="hfFiles"></div>
+    </div>
+  </div>
+</div>
+
 <div class="backdrop hidden" id="palsSheet">
   <div class="sheet">
     <div class="sheet-head"><h3>Pals</h3><button type="button" class="ghost" id="palsSheetClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
@@ -3373,6 +3962,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="set-row"><span><span class="set-label">Date &amp; time</span><span class="set-sub">Get the current date and time</span></span><label class="sw"><input type="checkbox" id="epTalDate" checked><span class="track"></span></label></div>
     <div class="set-row"><span><span class="set-label">Web search</span><span class="set-sub">Answer with a live web search (browser opens the results)</span></span><label class="sw"><input type="checkbox" id="epTalWeb" checked><span class="track"></span></label></div>
     <div class="set-row"><span><span class="set-label">Read web page</span><span class="set-sub">Read the full content of a web page (fetched on this device)</span></span><label class="sw"><input type="checkbox" id="epTalRead" checked><span class="track"></span></label></div>
+    <div class="sheet-sec">Knowledge files</div>
+    <div class="muted">Documents this pal can read — PDF, Word (.docx), .txt, .md. When you chat, the excerpts most relevant to your question are added to its context. Everything stays on this device.</div>
+    <div id="epDocs"></div>
+    <div class="btn-stack"><button id="epDocAdd" type="button" class="ghost">Attach document…</button></div>
+    <input type="file" id="epDocInput" accept=".pdf,.docx,.txt,.md" style="display:none">
     <div class="sheet-sec">Generation Settings</div>
     <div class="btn-stack"><button id="epGenBtn" type="button" class="ghost" style="justify-content:center">Configure Generation Settings</button></div>
     <div class="muted" id="epGenHint" style="margin-top:.3rem;text-align:center"></div>
@@ -3704,9 +4298,53 @@ try {
    language.py are in the repo for future server-side WAV handling.) */
 let recog = null, micListening = false;
 const micBtn = $('micBtn');
+/* Native Android speech (APK): the WebView has no SpeechRecognition, so
+   the Kotlin bridge (window.SaathiVoice) runs the system recognizer for
+   listening and the system TTS for speaking, calling back into
+   __saathiSpeechFinal / __saathiSpeakEnd. On PC browsers the Web Speech
+   API below is used instead. PocketPal-style hands-free voice mode:
+   speak -> auto-send -> hear the reply -> listen again. */
+function nativeVoice() { return window.SaathiVoice || null; }
+window.__saathiSpeechFinal = text => {
+  micListening = false;
+  if (micBtn) micBtn.classList.remove('listening');
+  const spoken = String(text || '').trim();
+  if (!spoken) return;
+  input.value = ((input.dataset.base || '') + ' ' + spoken).trim();
+  input.dispatchEvent(new Event('input'));
+  paintSendBtn();
+  if (handsFreeOn()) { toast('Heard you — sending'); form.requestSubmit(); }
+};
+window.__saathiSpeechError = msg => {
+  micListening = false;
+  if (micBtn) micBtn.classList.remove('listening');
+  toast('Voice input: ' + (msg || 'not available'));
+};
+window.__saathiSpeakEnd = () => {
+  speaking = false;
+  const cb = window.__saathiSpeakDone;
+  window.__saathiSpeakDone = null;
+  if (cb) { try { cb(); } catch (_) {} }
+};
 if (micBtn) micBtn.onclick = () => {
+  const nv = nativeVoice();
+  if (nv) {
+    if (micListening) {
+      try { nv.stopRecognition(); } catch (_) {}
+      micListening = false; micBtn.classList.remove('listening');
+      return;
+    }
+    input.dataset.base = input.value.trim();
+    micListening = true; micBtn.classList.add('listening');
+    try { nv.startRecognition(spokenLang()); }
+    catch (_) {
+      micListening = false; micBtn.classList.remove('listening');
+      toast('Could not start microphone');
+    }
+    return;
+  }
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { toast('Voice input needs Chrome or Edge browser'); return; }
+  if (!SR) { toast('Voice input needs Chrome or Edge — or the Android app'); return; }
   if (micListening) { try { recog.stop(); } catch (_) {} return; }
   recog = new SR();
   recog.lang = spokenLang();
@@ -3724,7 +4362,9 @@ if (micBtn) micBtn.onclick = () => {
     if (spoken) {
       input.value = ((input.dataset.base || '') + ' ' + spoken).trim();
       input.dispatchEvent(new Event('input'));
+      paintSendBtn();
     }
+    if (final && handsFreeOn()) form.requestSubmit();
   };
   input.dataset.base = input.value.trim();
   try { recog.start(); } catch (_) { toast('Could not start microphone'); }
@@ -3918,9 +4558,19 @@ async function copyText(text) {
 }
 let speaking = false;
 function speakText(text, onDone) {
+  const clean = String(text || '').replace(/https?:\/\/\S+/g, '').trim();
+  const nv = nativeVoice();
+  if (nv) {
+    if (speaking) { try { nv.stopSpeaking(); } catch (_) {} speaking = false; return; }
+    if (!clean) return;
+    speaking = true;
+    window.__saathiSpeakDone = onDone || null;
+    try { nv.speak(clean); }
+    catch (_) { speaking = false; window.__saathiSpeakDone = null; toast('Speech failed'); }
+    return;
+  }
   if (!('speechSynthesis' in window)) { toast('Speech is not supported in this browser'); return; }
   if (speaking) { speechSynthesis.cancel(); speaking = false; return; }
-  const clean = String(text || '').replace(/https?:\/\/\S+/g, '').trim();
   if (!clean) return;
   const u = new SpeechSynthesisUtterance(clean);
   u.onend = () => { speaking = false; if (onDone) { try { onDone(); } catch (_) {} } };
@@ -4641,7 +5291,7 @@ document.querySelectorAll('#modelFabMenu button').forEach(b => {
   b.onclick = async () => {
     $('modelFabMenu').classList.add('hidden');
     if (b.dataset.fab === 'upload') { $('uploadModelBtn').click(); }
-    else if (b.dataset.fab === 'hf') { window.open('https://huggingface.co/models?search=GGUF', '_blank'); }
+    else if (b.dataset.fab === 'hf') { openHfSheet(); }
     else if (b.dataset.fab === 'recommended') {
       const rec = modelsDataCache && (modelsDataCache.models || []).find(m => m.recommended);
       if (!rec) { toast('No recommended model for this device'); return; }
@@ -5048,6 +5698,70 @@ function collectPalDraft() {
   };
   return palDraft;
 }
+/* ---------------- pal knowledge files ---------------- */
+async function loadEpDocs() {
+  const wrap = $('epDocs'); if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!editingPalId) {
+    const d = document.createElement('div'); d.className = 'muted';
+    d.textContent = 'Save the pal first — then reopen it here to attach knowledge files.';
+    wrap.appendChild(d);
+    return;
+  }
+  try {
+    const r = await (await fetch('/api/pals/' + editingPalId + '/docs')).json();
+    if (r.error) {
+      const d = document.createElement('div'); d.className = 'muted'; d.textContent = r.error;
+      wrap.appendChild(d); return;
+    }
+    if (!r.docs || !r.docs.length) {
+      const d = document.createElement('div'); d.className = 'muted';
+      d.textContent = 'No knowledge files yet.';
+      wrap.appendChild(d); return;
+    }
+    r.docs.forEach(doc => {
+      const row = document.createElement('div'); row.className = 'doc-row';
+      const mid = document.createElement('div'); mid.className = 'grow';
+      const nm = document.createElement('div'); nm.textContent = doc.name;
+      const sub = document.createElement('div'); sub.className = 'muted';
+      sub.textContent = Math.round((doc.chars || 0) / 1000) + 'k characters · '
+        + (doc.chunks || 0) + ' excerpts';
+      mid.appendChild(nm); mid.appendChild(sub);
+      const del = document.createElement('button');
+      del.type = 'button'; del.className = 'ghost icon-btn';
+      del.innerHTML = ICONS.trash; del.title = 'Remove file';
+      del.onclick = async () => {
+        if (!(await uiConfirm('Remove "' + doc.name + '" from this pal\u2019s knowledge?', 'Remove file', {danger: true}))) return;
+        await fetch('/api/pals/' + editingPalId + '/docs/' + doc.id, {method: 'DELETE'});
+        loadEpDocs();
+        toast('File removed');
+      };
+      row.appendChild(mid); row.appendChild(del);
+      wrap.appendChild(row);
+    });
+  } catch (_) { wrap.innerHTML = '<div class="muted">Could not load knowledge files.</div>'; }
+}
+if ($('epDocAdd')) $('epDocAdd').onclick = () => { if ($('epDocInput')) $('epDocInput').click(); };
+if ($('epDocInput')) $('epDocInput').onchange = async () => {
+  const inp = $('epDocInput');
+  const f = inp.files && inp.files[0];
+  inp.value = '';
+  if (!f || !editingPalId) return;
+  if (f.size > 2500000) { toast('File too large — about 2.5 MB max'); return; }
+  try {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    }
+    const r = await (await fetch('/api/pals/' + editingPalId + '/docs', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: f.name, filename: f.name, file_b64: btoa(bin)})})).json();
+    if (r.error) { toast('⚠ ' + r.error); return; }
+    loadEpDocs();
+    toast('Knowledge file added ✓');
+  } catch (_) { toast('Could not add that file'); }
+};
 function openEditPal(pal) {
   editingPalId = pal ? pal.id : null;
   palDraft = pal ? JSON.parse(JSON.stringify(pal))
@@ -5065,6 +5779,7 @@ function openEditPal(pal) {
   $('epDelete').classList.toggle('hidden', !pal);
   $('epGenHint').textContent = palDraft.gen ? 'Custom generation settings' : 'Inherits global generation settings';
   renderEpPrompts(); renderEpColors();
+  loadEpDocs();
   $('editPalSheet').classList.remove('hidden');
 }
 $('epAddPrompt') && ($('epAddPrompt').onclick = () => { palDraft.prompts.push(''); renderEpPrompts(); const ins = $('epPrompts').querySelectorAll('input'); if (ins.length) ins[ins.length - 1].focus(); });
@@ -5761,12 +6476,159 @@ $('bStart') && ($('bStart').onclick = async () => {
   btn.disabled = false;
 });
 
+/* ---------------- photo attach (vision chat) ----------------
+   PocketPal-style: attach a photo, ask about it. The image is downscaled
+   on-device and sent with the next message; a vision (VL) model +
+   projector must be the active model for the reply to look at it. */
+let attachedPhoto = null;
+const photoBtn = $('photoBtn'), photoInput = $('photoInput'), photoPreview = $('photoPreview');
+function paintPhotoPreview() {
+  if (!photoPreview) return;
+  photoPreview.classList.toggle('hidden', !attachedPhoto);
+  if (attachedPhoto) {
+    const t = $('photoThumb'); if (t) t.src = attachedPhoto;
+    const n = $('photoName');
+    if (n) n.textContent = 'Photo attached — a vision model is needed to see it';
+  }
+}
+function clearAttachedPhoto() {
+  attachedPhoto = null;
+  if (photoInput) photoInput.value = '';
+  paintPhotoPreview();
+}
+if (photoBtn && photoInput) photoBtn.onclick = () => photoInput.click();
+if ($('photoClear')) $('photoClear').onclick = () => { clearAttachedPhoto(); toast('Photo removed'); };
+if (photoInput) photoInput.onchange = () => {
+  const f = photoInput.files && photoInput.files[0];
+  if (!f) return;
+  if (f.size > 12 * 1024 * 1024) { toast('Photo too large (max 12 MB)'); photoInput.value = ''; return; }
+  const img = new Image();
+  const url = URL.createObjectURL(f);
+  img.onload = () => {
+    try {
+      const maxSide = 1024;
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      attachedPhoto = canvas.toDataURL('image/jpeg', 0.85);
+      paintPhotoPreview();
+      toast('Photo attached — now ask about it');
+    } catch (_) { toast('Could not read that photo'); }
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); toast('Could not read that photo'); };
+  img.src = url;
+  photoInput.value = '';
+};
+
+/* ---------------- Hugging Face model browser ---------------- */
+let hfCurrentFiles = [];
+function openHfSheet() {
+  $('hfSheet').classList.remove('hidden');
+  const q = $('hfQuery'); if (q) q.focus();
+}
+if ($('hfClose')) $('hfClose').onclick = () => $('hfSheet').classList.add('hidden');
+function hfRepoRow(m) {
+  const row = document.createElement('div'); row.className = 'hf-row';
+  const mid = document.createElement('div'); mid.className = 'grow';
+  const id = document.createElement('div'); id.className = 'hf-id'; id.textContent = m.id;
+  const sub = document.createElement('div'); sub.className = 'muted';
+  sub.textContent = (m.pipeline_tag ? m.pipeline_tag + ' · ' : '')
+    + Number(m.downloads || 0).toLocaleString() + ' downloads' + (m.gated ? ' · gated (token needed)' : '');
+  mid.appendChild(id); mid.appendChild(sub);
+  const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Files';
+  btn.onclick = () => hfLoadFiles(m.id);
+  row.appendChild(mid); row.appendChild(btn);
+  return row;
+}
+async function hfSearch() {
+  const q = ($('hfQuery').value || '').trim();
+  const wrap = $('hfResults');
+  wrap.innerHTML = '<div class="muted">Searching Hugging Face…</div>';
+  try {
+    const r = await (await fetch('/api/hf/search?q=' + encodeURIComponent(q))).json();
+    wrap.innerHTML = '';
+    if (r.error) {
+      const d = document.createElement('div'); d.className = 'muted'; d.textContent = r.error;
+      wrap.appendChild(d); return;
+    }
+    if (!r.models || !r.models.length) {
+      const d = document.createElement('div'); d.className = 'muted';
+      d.textContent = 'No GGUF models found' + (q ? ' for "' + q + '"' : '') + '.';
+      wrap.appendChild(d); return;
+    }
+    r.models.forEach(m => wrap.appendChild(hfRepoRow(m)));
+  } catch (_) { wrap.innerHTML = '<div class="muted">Search failed — check your connection.</div>'; }
+}
+if ($('hfSearchBtn')) $('hfSearchBtn').onclick = hfSearch;
+if ($('hfQuery')) $('hfQuery').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { ev.preventDefault(); hfSearch(); }
+});
+async function hfLoadFiles(repo) {
+  const wrap = $('hfFiles');
+  $('hfFilesWrap').classList.remove('hidden');
+  $('hfFilesTitle').textContent = 'Files — ' + repo;
+  wrap.innerHTML = '<div class="muted">Loading files…</div>';
+  try {
+    const r = await (await fetch('/api/hf/files?repo=' + encodeURIComponent(repo))).json();
+    wrap.innerHTML = '';
+    if (r.error) {
+      const d = document.createElement('div'); d.className = 'muted'; d.textContent = r.error;
+      wrap.appendChild(d); return;
+    }
+    hfCurrentFiles = r.files || [];
+    const mm = hfCurrentFiles.find(f => f.mmproj);
+    if (!hfCurrentFiles.length) {
+      const d = document.createElement('div'); d.className = 'muted';
+      d.textContent = 'No .gguf files in this repo.';
+      wrap.appendChild(d); return;
+    }
+    hfCurrentFiles.forEach(f => {
+      const row = document.createElement('div'); row.className = 'hf-row';
+      const mid = document.createElement('div'); mid.className = 'grow';
+      const fn = document.createElement('div'); fn.className = 'hf-file'; fn.textContent = f.file;
+      const sub = document.createElement('div'); sub.className = 'muted';
+      sub.textContent = (f.size_mb != null ? '~' + f.size_mb + ' MB' : 'size unknown')
+        + (f.mmproj ? ' · vision projector (mmproj)' : '');
+      mid.appendChild(fn); mid.appendChild(sub);
+      const btn = document.createElement('button'); btn.type = 'button';
+      btn.textContent = f.mmproj ? 'Download projector' : 'Download';
+      btn.onclick = () => hfDownload(repo, f, mm);
+      row.appendChild(mid); row.appendChild(btn);
+      wrap.appendChild(row);
+    });
+  } catch (_) { wrap.innerHTML = '<div class="muted">Could not load files.</div>'; }
+}
+async function hfDownload(repo, f, mm) {
+  const body = {file: f.file, repo, size_mb: f.size_mb};
+  if (!f.mmproj && mm) body.mmproj = mm.file;
+  try {
+    const r = await (await fetch('/api/model/download', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)})).json();
+    if (r.error) { toast('Download: ' + r.error); return; }
+    toast('Downloading ' + f.file + ' — progress in Models');
+    $('hfSheet').classList.add('hidden');
+    navigateTo('/models');
+  } catch (_) { toast('Download failed to start'); }
+}
+
 /* ---------------- sending ---------------- */
 async function runSend(text, opts) {
   opts = opts || {};
   try { await ensureChat(); } catch (_) {}
   renderedChatId = currentChatId;
-  if (!opts.reuseUser) addMsg(text, 'user');
+  if (!opts.reuseUser) {
+    const userEl = addMsg(text, 'user');
+    if (opts.image && userEl) {
+      const im = document.createElement('img');
+      im.className = 'msg-photo'; im.src = opts.image; im.alt = 'Attached photo';
+      userEl.insertBefore(im, userEl.firstChild);
+    }
+  }
   const aiEl = addMsg('…', 'ai');
   if (opts.beforeEl && opts.beforeEl.isConnected) box.insertBefore(aiEl, opts.beforeEl);
   sending = true; sendBtn.innerHTML = ICONS.stop; sendBtn.classList.add('stop');
@@ -5774,6 +6636,7 @@ async function runSend(text, opts) {
   let full = '', doneEv = null;
   try {
     const payload = {prompt: text, chat_id: currentChatId};
+    if (opts.image) payload.image = opts.image;
     if (activePalId) payload.pal_id = activePalId;
     payload.think = thinkOn;
     if (opts.regenMid != null) payload.regen_mid = opts.regenMid;
@@ -5820,9 +6683,13 @@ async function runSend(text, opts) {
 async function send(e) {
   if (e) e.preventDefault();
   if (sending) { if (controller) controller.abort(); return; }
-  const text = input.value.trim(); if (!text) return;
+  const text = input.value.trim();
+  const photo = attachedPhoto;
+  if (!text && !photo) return;
   input.value = ''; input.style.height = 'auto';
-  await runSend(text);
+  clearAttachedPhoto();
+  paintSendBtn();
+  await runSend(text || 'Describe this image.', photo ? {image: photo} : {});
 }
 form.onsubmit = send;
 document.querySelectorAll('.chip').forEach(c => c.onclick = () => { input.value = c.dataset.q; form.requestSubmit(); });
@@ -6065,6 +6932,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"pals": list_pals(), "global_gen": dict(SETTINGS["gen"]),
                         "system_gen": GEN_SYSTEM_DEFAULTS,
                         "talent_defaults": TALENT_DEFAULTS})
+        elif path == "/api/hf/search":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            result = hf_search(str((qs.get("q") or [""])[0]))
+            self._json(result, 502 if "error" in result else 200)
+        elif path == "/api/hf/files":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            result = hf_files(str((qs.get("repo") or [""])[0]))
+            self._json(result, 502 if "error" in result else 200)
+        elif path.startswith("/api/pals/") and path.endswith("/docs"):
+            pid = _coerce_chat_id(path[len("/api/pals/"):-len("/docs")].strip("/"))
+            if pid is None or get_pal(pid) is None:
+                self._json({"error": "pal not found"}, 404)
+            else:
+                self._json({"docs": list_pal_docs(pid)})
         elif chat_id is not None:
             chat = get_chat(chat_id)
             self._json(chat if chat else {"error": "chat not found"},
@@ -6088,6 +6969,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"deleted": True, "id": mid})
             else:
                 self._json({"error": "message not found"}, 404)
+            return
+        if (len(parts) == 5 and parts[0] == "api" and parts[1] == "pals"
+                and parts[3] == "docs"):
+            pid = _coerce_chat_id(parts[2])
+            did = _coerce_chat_id(parts[4])
+            if pid is not None and did is not None and delete_pal_doc(pid, did):
+                self._json({"deleted": True, "id": did})
+            else:
+                self._json({"error": "document not found"}, 404)
             return
         mem_prefix = "/api/personal/memories/"
         if path.startswith(mem_prefix):
@@ -6250,6 +7140,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": str(exc)}, 400)
                 return
             self._json({"pal": pal, "pals": list_pals()}, 201)
+        elif path.startswith("/api/pals/") and path.endswith("/docs"):
+            pid = _coerce_chat_id(path[len("/api/pals/"):-len("/docs")].strip("/"))
+            try:
+                name = str(data.get("name") or data.get("filename") or "document")[:120]
+                _b64 = data.get("file_b64")
+                if _b64:
+                    if not isinstance(_b64, str) or len(_b64) > 4_000_000:
+                        raise ValueError("file too large (max about 2.5 MB)")
+                    text = _extract_doc_text(name, base64.b64decode(_b64))
+                else:
+                    text = str(data.get("text") or "")
+                doc = add_pal_doc(pid, name, text)
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+            except Exception as exc:  # bad base64 etc.
+                self._json({"error": f"could not read that file: {exc}"}, 400)
+            else:
+                self._json({"doc": doc, "docs": list_pal_docs(pid)}, 201)
         elif path.startswith("/api/pals/"):
             pid = _coerce_chat_id(path[len("/api/pals/"):])
             try:
@@ -6262,7 +7170,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json({"pal": pal, "pals": list_pals()})
         elif path == "/api/chat":
-            self._json(answer(str(data.get("prompt", "")), chat_id=data.get("chat_id"), regen_mid=data.get("regen_mid"), pal_id=data.get("pal_id"), think=data.get("think"), max_tokens=data.get("max_tokens")))
+            self._json(answer(str(data.get("prompt", "")), chat_id=data.get("chat_id"), regen_mid=data.get("regen_mid"), pal_id=data.get("pal_id"), think=data.get("think"), max_tokens=data.get("max_tokens"), image=data.get("image")))
         elif path == "/api/chat/stream":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -6270,7 +7178,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             try:
-                for ev in stream_answer(str(data.get("prompt", "")), chat_id=data.get("chat_id"), regen_mid=data.get("regen_mid"), pal_id=data.get("pal_id"), think=data.get("think"), max_tokens=data.get("max_tokens")):
+                for ev in stream_answer(str(data.get("prompt", "")), chat_id=data.get("chat_id"), regen_mid=data.get("regen_mid"), pal_id=data.get("pal_id"), think=data.get("think"), max_tokens=data.get("max_tokens"), image=data.get("image")):
                     self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
@@ -6296,7 +7204,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json({"error": "model file not found"}, 404)
         elif path == "/api/model/download":
-            result = _start_download(str(data.get("file", "")), str(data.get("token") or ""))
+            result = _start_download(str(data.get("file", "")), str(data.get("token") or ""), repo=data.get("repo"), size_mb=data.get("size_mb"), mmproj=data.get("mmproj"))
             self._json(result, 400 if "error" in result else 200)
         elif path == "/api/engine/install":
             result = _start_engine_install()

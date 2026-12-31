@@ -1852,5 +1852,378 @@ class PalsUnitTest(unittest.TestCase):
         self.assertIn("blocked", hit[0])
 
 
+class PocketPalParity42Test(unittest.TestCase):
+    """Task #42: PocketPal 1.25.1 parity — expanded catalog + vision
+    models, Hugging Face browser helpers, photo validation, mmproj
+    discovery, pal knowledge documents, native voice bridge markers."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig_db = app.HISTORY_DB
+        app.HISTORY_DB = os.path.join(tmp.name, "history.db")
+        self.addCleanup(lambda: setattr(app, "HISTORY_DB", orig_db))
+
+    # ---- catalog ----
+    def test_catalog_expanded_with_pocketpal_models(self):
+        ids = {m["id"] for m in app.MODELS}
+        for want in ["qwen35-2b", "qwen35-4b", "qwen25-coder-05b", "phi4-mini",
+                     "ministral-3b", "ling-tiny", "granite-42-3b", "tiny-aya",
+                     "gemma-3-4b", "gemma-4-e4b", "lfm25-12b", "lfm25-26b",
+                     "lfm25-8b-a1b", "smolvlm-500m", "lfm3-vl-2b",
+                     "bonsai-2-2b", "bonsai-2-4b"]:
+            self.assertIn(want, ids)
+        q = app.get_model("Qwen3.5-2B-Q4_K_M.gguf")
+        self.assertIsNotNone(q)
+        self.assertIn("unsloth/Qwen3.5-2B-GGUF", q["url"])
+        self.assertGreaterEqual(len(app.MODELS), 24)
+
+    def test_vision_catalog_entries_have_mmproj(self):
+        for mid in ["lfm25-vl-450m", "smolvlm-500m", "lfm3-vl-2b",
+                    "bonsai-2-2b", "bonsai-2-4b"]:
+            entry = app.get_model(mid)
+            self.assertIsNotNone(entry, mid)
+            self.assertTrue(entry.get("mmproj"), mid)
+            self.assertTrue(entry["mmproj_url"].startswith("https://huggingface.co/"), mid)
+            self.assertTrue(entry["mmproj"].lower().endswith(".gguf"), mid)
+
+    # ---- HF browser helpers ----
+    def test_hf_repo_guard(self):
+        self.assertEqual(app._hf_clean_repo("unsloth/Qwen3.5-2B-GGUF"),
+                         "unsloth/Qwen3.5-2B-GGUF")
+        self.assertEqual(app._hf_clean_repo("/bartowski/x-GGUF/"), "bartowski/x-GGUF")
+        for bad in ["../etc", "a/b/c", "a//b", "no-slash", "a/../b", "", None, "a b/c"]:
+            self.assertIsNone(app._hf_clean_repo(bad), bad)
+
+    def test_hf_entry_builds_download_urls(self):
+        e = app._hf_entry("unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1400)
+        self.assertEqual(
+            e["url"],
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf")
+        self.assertEqual(e["file"], "Qwen3.5-2B-Q4_K_M.gguf")
+        self.assertIsNone(app._hf_entry("unsloth/Qwen3.5-2B-GGUF", "readme.md"))
+        self.assertIsNone(app._hf_entry("bad repo!", "m.gguf"))
+        e2 = app._hf_entry("ggml-org/SmolVLM-500M-Instruct-GGUF",
+                           "SmolVLM-500M-Instruct-Q8_0.gguf", 640,
+                           "mmproj-SmolVLM-500M-Instruct-Q8_0.gguf")
+        self.assertTrue(e2["mmproj_url"].endswith("/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf"))
+
+    def test_hf_search_and_files_with_stubbed_http(self):
+        from unittest import mock
+
+        class _Resp:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def read(self):
+                return json.dumps(self._payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        seen = {}
+
+        def fake_open(req, timeout=None):
+            seen["url"] = req.full_url
+            if "blobs=true" in req.full_url:
+                return _Resp({"siblings": [
+                    {"rfilename": "model-Q4_K_M.gguf", "size": 1_400_000_000},
+                    {"rfilename": "mmproj-model-Q8_0.gguf", "size": 450_000_000},
+                    {"rfilename": "README.md", "size": 1000},
+                    {"rfilename": "sub/inner.gguf", "size": 5},
+                ]})
+            return _Resp([{"id": "unsloth/Qwen3.5-2B-GGUF", "downloads": 1234,
+                           "likes": 56, "pipeline_tag": "text-generation",
+                           "gated": False}])
+
+        with mock.patch("urllib.request.urlopen", fake_open):
+            found = app.hf_search("qwen3")
+            self.assertIn("filter=gguf", seen["url"])
+            self.assertEqual(found["models"][0]["id"], "unsloth/Qwen3.5-2B-GGUF")
+            self.assertEqual(found["models"][0]["downloads"], 1234)
+            files = app.hf_files("unsloth/Qwen3.5-2B-GGUF")
+            self.assertEqual(len(files["files"]), 2)  # README + nested dropped
+            self.assertFalse(files["files"][0]["mmproj"])  # models listed first
+            self.assertTrue(files["files"][1]["mmproj"])
+            self.assertEqual(files["files"][1]["size_mb"], 450.0)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.assertIn("error", app.hf_search("x"))
+            self.assertIn("error", app.hf_files("unsloth/Qwen3.5-2B-GGUF"))
+        self.assertIn("error", app.hf_files("../etc/passwd"))
+
+    def test_download_model_fetches_mmproj_companion(self):
+        calls = []
+
+        def fake_download_file(url, dest, progress=None, headers=None, chunk=262144):
+            calls.append(os.path.basename(dest))
+            with open(dest, "wb") as fh:
+                fh.write(b"GGUF")
+                fh.truncate(60_000_000)
+            if progress:
+                progress(60_000_000, 60_000_000)
+            return dest
+
+        orig = download_models.download_file
+        download_models.download_file = fake_download_file
+        self.addCleanup(lambda: setattr(download_models, "download_file", orig))
+        with tempfile.TemporaryDirectory() as td:
+            entry = app.get_model("smolvlm-500m")
+            download_models.download_model(entry, td)
+            self.assertIn("SmolVLM-500M-Instruct-Q8_0.gguf", calls)
+            self.assertIn("mmproj-SmolVLM-500M-Instruct-Q8_0.gguf", calls)
+            calls.clear()
+            download_models.download_model(entry, td)  # both present: no refetch
+            self.assertEqual(calls, [])
+
+    # ---- vision plumbing ----
+    def test_clean_image_validation(self):
+        import base64 as _b64
+        good = "data:image/png;base64," + _b64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+        self.assertEqual(app._clean_image(good), good)
+        self.assertIsNone(app._clean_image(None))
+        self.assertIsNone(app._clean_image(""))
+        self.assertIsNone(app._clean_image("https://example.com/x.png"))
+        self.assertIsNone(app._clean_image("data:image/png;base64,!!!nope!!!"))
+        self.assertIsNone(app._clean_image("data:image/png;base64," + "A" * 3_500_000))
+        self.assertIsNone(app._clean_image("data:text/plain;base64,aGk="))
+        self.assertIsNone(app._clean_image(12345))
+
+    def test_image_message_shape(self):
+        import base64 as _b64
+        img = "data:image/jpeg;base64," + _b64.b64encode(b"\xff\xd8\xff").decode()
+        msgs = app._messages("what is this?", None, None, image=img)
+        content = msgs[-1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0], {"type": "text", "text": "what is this?"})
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertEqual(content[1]["image_url"]["url"], img)
+        plain = app._messages("hello there", None, None)
+        self.assertEqual(plain[-1]["content"], "hello there")
+
+    def test_bad_image_gets_friendly_vision_reply(self):
+        out = app.answer("", image="data:image/png;base64,junk!!")
+        self.assertEqual(out["source"], "vision")
+        self.assertIn("couldn't be read", out["reply"])
+        out2 = app.answer("")
+        self.assertEqual(out2["reply"], "Type a message first.")
+
+    def test_local_create_refuses_text_fallback_for_images(self):
+        class _FakeLLM:
+            def create_chat_completion(self, **kw):
+                raise TypeError("chat handler needed for images")
+
+            def create_completion(self, **kw):
+                return {"choices": [{"message": {"content": "fallback-used"}}]}
+
+        with self.assertRaises(TypeError):
+            app._local_create(_FakeLLM(),
+                              [{"role": "user", "content": "x"}],
+                              False, None, 16, image_ok=True)
+        out = app._local_create(_FakeLLM(),
+                                [{"role": "user", "content": "x"}],
+                                False, None, 16)
+        self.assertEqual(out["choices"][0]["message"]["content"], "fallback-used")
+
+    def test_mmproj_discovery_and_installed_exclusion(self):
+        with tempfile.TemporaryDirectory() as td:
+            def _mk(name, size):
+                p = os.path.join(td, name)
+                with open(p, "wb") as fh:
+                    fh.truncate(size)
+                return p
+
+            model = _mk("SmolVLM-500M-Instruct-Q8_0.gguf", 60_000_000)
+            _mk("mmproj-SmolVLM-500M-Instruct-Q8_0.gguf", 110_000_000)
+            _mk("other-model.gguf", 60_000_000)
+            orig = app.MODELS_DIR
+            app.MODELS_DIR = td
+            self.addCleanup(lambda: setattr(app, "MODELS_DIR", orig))
+            found = app._find_mmproj(model)
+            self.assertIsNotNone(found)
+            self.assertTrue(found.endswith("mmproj-SmolVLM-500M-Instruct-Q8_0.gguf"))
+            installed = app._installed_files()
+            self.assertNotIn("mmproj-SmolVLM-500M-Instruct-Q8_0.gguf", installed)
+            self.assertIn("SmolVLM-500M-Instruct-Q8_0.gguf", installed)
+            # no catalog link, but exactly one projector exists -> that one
+            self.assertIsNotNone(app._find_mmproj(os.path.join(td, "other-model.gguf")))
+
+    # ---- pal knowledge ----
+    def test_pal_doc_lifecycle_and_retrieval(self):
+        pal = app.create_pal({"name": "Scholar"})
+        pid = pal["id"]
+        text = ("Pokhara is a city in Nepal beside Phewa Lake.\n\n"
+                "The capital of Nepal is Kathmandu. Kathmandu has many temples.\n\n"
+                "Cooking rice needs water and heat for about twenty minutes.")
+        doc = app.add_pal_doc(pid, "notes.txt", text)
+        self.assertGreater(doc["chunks"], 0)
+        docs = app.list_pal_docs(pid)
+        self.assertEqual(len(docs), 1)
+        pal_now = app.get_pal(pid)
+        hit = app._pal_knowledge_context(pal_now, "what is the capital of Nepal?")
+        self.assertIn("Kathmandu", hit)
+        self.assertIn("Knowledge files attached", hit)
+        miss = app._pal_knowledge_context(pal_now, "quantum chromodynamics lecture")
+        self.assertEqual(miss, "")
+        self.assertTrue(app.delete_pal_doc(pid, doc["id"]))
+        self.assertEqual(app.list_pal_docs(pid), [])
+        self.assertFalse(app.delete_pal_doc(pid, doc["id"]))
+
+    def test_pal_doc_rejects_empty_and_unknown_pal(self):
+        with self.assertRaises(ValueError):
+            app.add_pal_doc(999999, "x.txt", "some text here")
+        pal = app.create_pal({"name": "Empty"})
+        with self.assertRaises(ValueError):
+            app.add_pal_doc(pal["id"], "x.txt", "   ")
+
+    def test_doc_text_extraction_pdf_docx_txt(self):
+        import io as _io
+        import zipfile as _zf
+        stream = b"BT (Hello from the PDF) Tj ET"
+        pdf = (b"%PDF-1.4\n1 0 obj<</Length " + str(len(stream)).encode()
+               + b">>stream\n" + stream + b"\nendstream endobj")
+        self.assertIn("Hello from the PDF", app._extract_doc_text("a.pdf", pdf))
+        buf = _io.BytesIO()
+        with _zf.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", "<w:p><w:t>Word &amp; doc</w:t></w:p>")
+        self.assertIn("Word & doc", app._extract_doc_text("a.docx", buf.getvalue()))
+        self.assertEqual(app._extract_doc_text("a.txt", "héllo".encode("utf-8")), "héllo")
+        with self.assertRaises(ValueError):
+            app._extract_doc_text("a.pdf", b"%PDF-1.4 no text streams here")
+        with self.assertRaises(ValueError):
+            app._extract_doc_text("a.exe", b"\x00\x01\x02binary")
+
+    def test_chunk_text_splits_long_paragraphs(self):
+        chunks = app._chunk_text("word " * 900)
+        self.assertGreater(len(chunks), 3)
+        self.assertTrue(all(len(c) <= 1200 for c in chunks))
+
+    def test_messages_include_pal_knowledge(self):
+        pal = app.create_pal({"name": "Guide"})
+        app.add_pal_doc(pal["id"], "geo.txt",
+                        "The Phewa Lake is in Pokhara.\n\nMountains are tall.")
+        msgs = app._messages("Tell me about Phewa Lake in Pokhara", None,
+                             app.get_pal(pal["id"]))
+        self.assertIn("Phewa Lake", msgs[0]["content"])
+        self.assertIn("Knowledge files attached", msgs[0]["content"])
+
+    # ---- UI markers ----
+    def test_voice_bridge_and_new_ui_present(self):
+        html = app.HTML_PAGE
+        for needle in ["SaathiVoice", "__saathiSpeechFinal", "photoBtn",
+                       "photoPreview", "hfSheet", "hfSearchBtn", "epDocs",
+                       "epDocInput", "Browse Hugging Face", "Knowledge files"]:
+            self.assertIn(needle, html)
+        kt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "android", "app", "src", "main", "java", "com",
+                               "saathipal", "app", "MainActivity.kt")
+        with open(kt_path, encoding="utf-8") as fh:
+            kt = fh.read()
+        self.assertIn("SaathiVoice", kt)
+        self.assertIn("RecognizerIntent", kt)
+        self.assertIn("TextToSpeech", kt)
+
+
+class PocketPalLive42Test(unittest.TestCase):
+    """Task #42 over real HTTP: pal-docs endpoints, HF endpoint shapes,
+    photo chat without a model, catalog vision flags."""
+
+    PORT3 = 18233
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        models_dir = os.path.join(cls._tmp.name, "models")
+        os.makedirs(models_dir)
+        env = dict(os.environ)
+        env.update({"ARGON_PORT": str(cls.PORT3), "ARGON_HOST": "127.0.0.1",
+                    "ARGON_HISTORY_DB": os.path.join(cls._tmp.name, "history.db"),
+                    "ARGON_MODELS_DIR": models_dir})
+        cls.proc = subprocess.Popen(
+            [sys.executable, "app.py"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                if _http_on(cls.PORT3, "GET", "/api/status", timeout=2)[0] == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("app did not start for pocketpal42 live test")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except Exception:
+            cls.proc.kill()
+        cls._tmp.cleanup()
+
+    def test_pal_docs_http_roundtrip(self):
+        import base64 as _b64
+        status, body = _http_on(self.PORT3, "POST", "/api/pals", {"name": "DocPal"})
+        self.assertEqual(status, 201)
+        pid = json.loads(body)["pal"]["id"]
+        raw = "The Phewa Lake sits in Pokhara.\n\nRara Lake is in Mugu.".encode()
+        status, body = _http_on(self.PORT3, "POST", f"/api/pals/{pid}/docs",
+                                {"name": "lakes.txt",
+                                 "file_b64": _b64.b64encode(raw).decode()})
+        self.assertEqual(status, 201, body)
+        doc = json.loads(body)["doc"]
+        status, body = _http_on(self.PORT3, "GET", f"/api/pals/{pid}/docs")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(body)["docs"]), 1)
+        status, body = _http_on(self.PORT3, "POST", f"/api/pals/{pid}/docs",
+                                {"name": "x.pdf", "file_b64": "!!!not-base64!!!"})
+        self.assertEqual(status, 400, body)
+        status, body = _http_on(self.PORT3, "DELETE",
+                                f"/api/pals/{pid}/docs/{doc['id']}")
+        self.assertEqual(status, 200, body)
+        status, body = _http_on(self.PORT3, "GET", f"/api/pals/{pid}/docs")
+        self.assertEqual(json.loads(body)["docs"], [])
+        status, _body = _http_on(self.PORT3, "DELETE",
+                                 f"/api/pals/{pid}/docs/{doc['id']}")
+        self.assertEqual(status, 404)
+        status, _body = _http_on(self.PORT3, "GET", "/api/pals/999999/docs")
+        self.assertEqual(status, 404)
+
+    def test_models_catalog_has_vision_flags(self):
+        status, body = _http_on(self.PORT3, "GET", "/api/models")
+        self.assertEqual(status, 200)
+        models = {m["id"]: m for m in json.loads(body)["models"]}
+        self.assertTrue(models["smolvlm-500m"]["vision"])
+        self.assertFalse(models["phone"]["vision"])
+        self.assertFalse(models["smolvlm-500m"]["mmproj_installed"])
+
+    def test_hf_endpoints_respond_safely(self):
+        status, body = _http_on(self.PORT3, "GET",
+                                "/api/hf/files?repo=..%2Fetc%2Fpasswd")
+        self.assertEqual(status, 502)
+        self.assertIn("error", json.loads(body))
+        status, body = _http_on(self.PORT3, "GET", "/api/hf/search?q=qwen")
+        self.assertIn(status, (200, 502))
+        data = json.loads(body)
+        self.assertTrue("models" in data or "error" in data)
+
+    def test_chat_photo_without_model_is_graceful(self):
+        import base64 as _b64
+        img = "data:image/png;base64," + _b64.b64encode(b"\x89PNG\r\n").decode()
+        status, body = _http_on(self.PORT3, "POST", "/api/chat",
+                                {"prompt": "look at this", "image": img})
+        self.assertEqual(status, 200, body)
+        data = json.loads(body)
+        self.assertEqual(data["source"], "no-model")
+        status, body = _http_on(self.PORT3, "POST", "/api/chat",
+                                {"prompt": "look", "image": "data:image/png;base64,junk!!"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["source"], "vision")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

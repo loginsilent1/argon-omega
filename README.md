@@ -68,7 +68,14 @@ lightweight alternative.
 | `--model pc` / `--ram-mb 4096` | Qwen2.5 3B Q4_K_M | ~1.9 GB | 4 GB | PC |
 | `--model lfm25-350m` | LFM2.5 350M Q4_K_M | ~220 MB | **1 GB** | Liquid AI tiny hybrid; fastest here, great for extraction/structured replies |
 | `--model qwen35-08b` | Qwen3.5 0.8B Q4_K_M | ~580 MB | 2 GB | newest small Qwen; smarter than the 0.5B |
-| `--model lfm25-vl-450m` | LFM2.5-VL 450M Q4_K_M | ~230 MB | **1 GB** | vision-language tiny model (Saathi uses the text backbone; no vision projector) |
+| `--model lfm25-vl-450m` | LFM2.5-VL 450M Q4_K_M | ~230 MB | **1 GB** | vision-language tiny model — photo chat works out of the box (mmproj projector included in the download) |
+
+The full in-app catalog (24 models) mirrors PocketPal 1.25.1's own picks —
+Qwen3.5, Gemma 4, LiquidAI LFM2.5/LFM3-VL, SmolVLM, Ternary Bonsai, Phi-4-mini,
+Ministral, Granite, Tiny Aya and more — including **vision (VL) models** whose
+download also fetches the mmproj projector, so photo chat works immediately.
+Any other GGUF repo can be browsed and downloaded too: Models → ＋ FAB →
+**Browse Hugging Face** (search → pick a file → Download), all on-device.
 
 In the app: **🧠 Models** (opened from Settings) detects your RAM and marks
 the best fit ("✓ recommended for this device"; larger models are labelled
@@ -174,7 +181,9 @@ A **left sidebar** (permanent on desktop, drawer via ☰ on phones) holds:
   links (GitHub star / issues), Tour (replay the welcome), and
   open-source notices (llama.cpp MIT, model licenses).
 - **Pals page + sheets** (`/pals`, from Settings or the **Pal:** button
-  above the chat box): PocketPal-style personas — name, personality
+  above the chat box): PocketPal-style personas — name, personality, plus **Knowledge files**
+  (attach PDF/Word/txt/markdown documents to a pal; the excerpts relevant
+  to your question join its context in chat — on-device retrieval)
   (system prompt), greeting message, suggested prompts (shown as chat
   chips), colour, and **talents** (HTML preview rendered in a sandboxed
   frame, math/date-time instant answers, web-search links, and reading a
@@ -197,12 +206,12 @@ A **left sidebar** (permanent on desktop, drawer via ☰ on phones) holds:
   send, the **Pal:** picker (a tabbed Pals/Models sheet; new pals are
   created from the Pals page), a **Think**
   toggle (reasoning shown in a collapsible “Thinking” box and kept in
-  context, or stripped), mic, and a hands-free voice toggle.
+  context, or stripped), a photo-attach button for vision models, mic, and a hands-free voice toggle.
 - **Models page (PocketPal-style)**: Ready to Use / Available to Download
   sections with cards (▲ Offload / Use / ⬇ Download, ⚙ generation
   settings, 🗑 delete or ✕ hide, ⇅ details), a filter menu (Hugging Face
   Models, Downloaded Models, Group by Model Type, Reset Models List) and a
-  ＋ FAB (upload .gguf, browse Hugging Face, download the recommended one).
+  ＋ FAB (upload .gguf, browse Hugging Face in-app — search any repo and download a file, projector included for VL models, download the recommended one).
 - **Benchmark page** (`/benchmark`): device info (cores, RAM, storage,
   browser/OS) and a one-click test that runs a short generation on the
   chosen model and records prompt-processing tok/s, token-generation
@@ -271,8 +280,11 @@ inside Settings** (both copies stay in sync, same API):
 
 ## Voice, commands & message actions 🎤
 
-- **Voice input:** 🎤 button in the composer (browser speech recognition —
-  zero download; Chrome/Edge on Android works best).
+- **Voice input:** 🎤 button in the composer — zero download, PocketPal-style
+  hands-free voice mode (listen → send → speak reply → listen again). In the
+  Android app this uses the phone's built-in speech recognizer and TTS voices
+  via a native bridge (WebViews have no SpeechRecognition API); in a PC
+  browser it uses Chrome/Edge speech recognition + speech synthesis.
 - **Voice output:** 🔊 Read aloud on every reply, plus an *auto-speak* toggle in
   Settings (browser speech synthesis). Buddy's PC voice models
   (Vosk/Whisper/Piper) are separate downloads not bundled in its repo; the

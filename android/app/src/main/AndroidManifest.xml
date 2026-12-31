@@ -22,4 +22,13 @@
             </intent-filter>
         </activity>
     </application>
+
+    <!-- Let the voice bridge find the system speech recognizer on
+         Android 11+ (package visibility). No RECORD_AUDIO permission is
+         needed: the recognizer activity owns the microphone. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
 </manifest>
