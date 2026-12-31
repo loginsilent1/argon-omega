@@ -322,6 +322,42 @@ class EngineInstallTest(unittest.TestCase):
         self.assertIn("paintEngineCard", app.HTML_PAGE)
 
 
+class RamDetectionTest(unittest.TestCase):
+    """Regression: on Windows detect_ram_mb() returned None (no
+    /proc/meminfo, no os.sysconf) and main()'s boot print crashed on
+    int(None) — the app never started. Detection now includes the
+    Windows GlobalMemoryStatusEx path, and the boot label is None-safe."""
+
+    def test_ram_boot_text_handles_unknown(self):
+        self.assertEqual(app._ram_boot_text(None), "unknown")
+        self.assertEqual(app._ram_boot_text(0), "unknown")
+        self.assertEqual(app._ram_boot_text(6144.9), "6144 MB")
+
+    def test_main_boot_line_never_ints_ram_directly(self):
+        import inspect
+        src = inspect.getsource(app.main)
+        self.assertNotIn("int(ram)", src)
+        self.assertIn("_ram_boot_text(ram)", src)
+
+    def test_recommend_unknown_ram_is_phone_model(self):
+        self.assertIs(app.recommend(None), app.MODELS[0])
+        self.assertTrue(app.fits_ram(app.MODELS[0], None))
+        big = [m for m in app.MODELS if m["min_ram_mb"] > 1024]
+        self.assertTrue(big)  # catalog does contain bigger models
+        self.assertFalse(app.fits_ram(big[0], None))
+
+    def test_detect_ram_never_raises(self):
+        v = app.detect_ram_mb()
+        self.assertTrue(v is None or v > 0)
+
+    def test_win_phys_ram_mb_shape(self):
+        total, avail = app.win_phys_ram_mb()
+        for v in (total, avail):
+            self.assertTrue(v is None or v > 0)
+        if total is not None and avail is not None:
+            self.assertLessEqual(avail, total)
+
+
 class HistoryTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

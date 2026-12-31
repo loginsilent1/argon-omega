@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from models_catalog import MODELS, detect_ram_mb, fits_ram, get_model, recommend
+from models_catalog import MODELS, detect_ram_mb, fits_ram, get_model, recommend, win_phys_ram_mb
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.environ.get("ARGON_MODELS_DIR") or os.path.join(BASE_DIR, "models")
@@ -2234,29 +2234,11 @@ def _system_ram() -> tuple[float | None, float | None]:
     except Exception:
         pass
     if used is None and os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            class _MemoryStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            st = _MemoryStatus()
-            st.dwLength = ctypes.sizeof(st)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                total = st.ullTotalPhys / (1024 * 1024)
-                used = (st.ullTotalPhys - st.ullAvailPhys) / (1024 * 1024)
-        except Exception:
-            pass
+        win_total, win_avail = win_phys_ram_mb()
+        if win_total:
+            total = win_total
+            if win_avail is not None:
+                used = max(0.0, win_total - win_avail)
     if used is None:
         try:  # macOS vm_stat (absent elsewhere -> skipped quietly)
             out = subprocess.run(["vm_stat"], capture_output=True, text=True,
@@ -6274,13 +6256,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
 
+def _ram_boot_text(ram) -> str:
+    """Boot-log RAM label. Detection can legitimately fail (returns None
+    on exotic systems); the app must still start — never int(None)."""
+    return f"{int(ram)} MB" if ram else "unknown"
+
+
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     ram = detect_ram_mb()
     rec = recommend(ram)
     installed = _installed_files()
     print(f"[Saathi Pal] chat at http://127.0.0.1:{PORT}/  (bind {HOST}:{PORT})", flush=True)
-    print(f"[Saathi Pal] RAM detected: {int(ram)} MB; recommended model: {rec['id']} ({rec['file']})", flush=True)
+    print(f"[Saathi Pal] RAM detected: {_ram_boot_text(ram)}; recommended model: {rec['id']} ({rec['file']})", flush=True)
     print(f"[Saathi Pal] installed models: {installed or 'none — instant mode until you download one'}", flush=True)
     print(f"[Saathi Pal] llama-server binary: {_find_llama_bin() or 'not found (install from Models > Install AI engine, or see README)'}", flush=True)
     print(f"[Saathi Pal] AI engine: {_engine_kind()}", flush=True)

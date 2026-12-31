@@ -117,8 +117,41 @@ def recommend(ram_mb: float | None) -> dict:
     return MODELS[3]              # pc (4 GB+)
 
 
+def win_phys_ram_mb() -> tuple[float | None, float | None]:
+    """(total, available) physical RAM in MB on Windows, via
+    GlobalMemoryStatusEx; (None, None) anywhere else or on failure.
+    (detect_ram_mb used to return None on every Windows machine —
+    /proc/meminfo and os.sysconf do not exist there.)"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemoryStatus()
+        st.dwLength = ctypes.sizeof(_MemoryStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            total = st.ullTotalPhys / (1024 * 1024)
+            avail = st.ullAvailPhys / (1024 * 1024)
+            return (total or None), (avail or None)
+    except Exception:
+        pass
+    return None, None
+
+
 def detect_ram_mb() -> float | None:
-    """Best-effort total-RAM detection (Linux/Termux first, then sysconf)."""
+    """Best-effort total-RAM detection: /proc/meminfo (Linux/Termux),
+    then sysconf, then Windows GlobalMemoryStatusEx."""
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:
@@ -134,4 +167,5 @@ def detect_ram_mb() -> float | None:
             return pages * page_size / (1024 * 1024)
     except Exception:
         pass
-    return None
+    total, _avail = win_phys_ram_mb()
+    return total
