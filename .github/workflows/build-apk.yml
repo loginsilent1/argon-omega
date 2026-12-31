@@ -379,10 +379,12 @@ jobs:
           assert pw, "stable keystore password property not found"
           p = "pocketpal-copy/frontend/android/app/build.gradle"
           s = open(p, encoding="utf-8").read()
-          old_sig = """            storeFile file('debug.keystore')
-            storePassword 'android'
-            keyAlias 'androiddebugkey'
-            keyPassword 'android'"""
+          old_sig = "\n".join([
+              "            storeFile file('debug.keystore')",
+              "            storePassword 'android'",
+              "            keyAlias 'androiddebugkey'",
+              "            keyPassword 'android'",
+          ])
           new_sig = ("            storeFile file('../../../../android/signing/saathi.keystore')\n"
                      f"            storePassword '{pw}'\n"
                      "            keyAlias 'saathi'\n"
