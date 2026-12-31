@@ -2635,6 +2635,20 @@ class PocketPalNative50Test(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             self.assertIn("saathi-pal-native.apk", fh.read())
 
+    def test_database_model_sources_present(self):
+        """Regression (#50): the root .gitignore `models/` pattern once
+        swallowed pocketpal-copy/frontend/src/database/models/*, so the
+        native Metro bundle failed on unresolved LocalPal. The pattern
+        is now anchored (/models/) and these sources must exist."""
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "pocketpal-copy", "frontend", "src",
+                            "database", "models")
+        for name in ("LocalPal.ts", "Message.ts", "ChatSession.ts",
+                     "CachedPal.ts", "CompletionSetting.ts",
+                     "GlobalSetting.ts", "SyncStatus.ts", "UserLibrary.ts",
+                     "index.ts"):
+            self.assertTrue(os.path.isfile(os.path.join(base, name)), name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,5 +1,5 @@
 # downloaded AI models (multi-hundred-MB / multi-GB) — fetch via download_models.py
-models/
+/models/
 *.gguf
 *.part
 *.safetensors
