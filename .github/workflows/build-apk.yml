@@ -100,3 +100,28 @@ jobs:
             replies + knowledge base inside the APK; full on-device AI via the
             Termux/PC paths in the repo).
           files: saathi-pal.apk
+
+      - name: Build PC package zip
+        run: |
+          rm -rf saathi-pal
+          mkdir -p saathi-pal/models
+          cp app.py models_catalog.py download_models.py buddy_commands.py voice.py language.py nepali_date.py requirements.txt README.md setup.sh setup.bat setup_phone.sh start.sh start.bat saathi-pal/
+          cp -r kbdata assets saathi-pal/
+          touch saathi-pal/models/.gitkeep
+          zip -qr saathi-pal-pc.zip saathi-pal
+          ls -la saathi-pal-pc.zip
+
+      - name: Publish PC zip to the rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pc-latest
+          name: Saathi Pal PC (latest build)
+          prerelease: true
+          body: |
+            Latest Saathi Pal PC package, rebuilt automatically on every push.
+            Unzip, then run start.bat (Windows) or ./start.sh (Mac/Linux) and
+            open http://127.0.0.1:8080 — setup.bat / setup.sh install the model
+            and the AI engine on first run (or tap Models > Install AI engine
+            inside the app). 100% offline once set up. For real on-device AI
+            on a phone, see setup_phone.sh in the repo.
+          files: saathi-pal-pc.zip
