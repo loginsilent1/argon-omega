@@ -409,6 +409,40 @@ jobs:
         working-directory: pocketpal-copy/frontend
         run: yarn install --frozen-lockfile
 
+      - name: Write placeholder google-services.json (offline Firebase stub)
+        run: |
+          cat > pocketpal-copy/frontend/android/app/google-services.json <<'EOF'
+          {
+            "project_info": {
+              "project_number": "123456789012",
+              "project_id": "saathi-pal",
+              "storage_bucket": "saathi-pal.firebasestorage.app"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:123456789012:android:0123456789abcdef0123456789abcdef",
+                  "android_client_info": {
+                    "package_name": "com.saathipal.app"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSySaathiPalDummyKeyForLocalBuildsOnly0"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+
       - name: Build native APK (gradle assembleProdDebug)
         run: |
           cd pocketpal-copy/frontend

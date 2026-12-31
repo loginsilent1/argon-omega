@@ -2629,6 +2629,7 @@ class PocketPalNative50Test(unittest.TestCase):
         self.assertIn("saathi-pal-native.apk", wf)
         self.assertIn("android/signing/saathi.keystore", wf)
         self.assertIn("ndk;27.3.13750724", wf)
+        self.assertIn("google-services.json", wf)
 
     def test_readme_links_native_apk(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
