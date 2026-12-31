@@ -38,7 +38,23 @@ jobs:
           ls android/app/src/main/python android/app/src/main/assets/chaquo/python
 
       - name: Build debug APK
-        run: cd android && gradle assembleDebug --stacktrace
+        run: |
+          cd android
+          set +e
+          gradle assembleDebug --stacktrace 2>&1 | tee ../build.log
+          echo "gradle exit: ${PIPESTATUS[0]}" | tee -a ../build.log
+          tail -120 ../build.log
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Fail if APK is missing
+        run: test -f android/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
