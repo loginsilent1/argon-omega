@@ -356,6 +356,7 @@ jobs:
       - name: Set up Android SDK 37 + NDK 27.3
         run: |
           set +e
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           echo "::notice title=SDK::ANDROID_HOME=$ANDROID_HOME sdkmanager=$(sdkmanager --version 2>&1 | head -1)"
           yes | sdkmanager --licenses >/dev/null 2>&1
           for pkg in "platform-tools" "platforms;android-37" "platforms;android-36" "build-tools;37.0.0" "ndk;27.3.13750724" "cmake;3.22.1"; do
@@ -369,7 +370,8 @@ jobs:
       - name: Assemble RN layout and patch signing (stable key, arm64-only)
         run: |
           cp -r pocketpal-copy/backend/android pocketpal-copy/frontend/android
-          python3 - <<'PYEOF'
+          set +e
+          python3 - <<'PYEOF' 2>&1 | tee patch-signing.log
           pw = ""
           for line in open("android/gradle.properties", encoding="utf-8"):
               if line.startswith("SAATHI_KEYSTORE_PASSWORD="):
@@ -394,6 +396,12 @@ jobs:
           open(p, "w", encoding="utf-8").write(s)
           print("native build patched: stable signing, arm64-only, run-number versionCode")
           PYEOF
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            E=$(tail -25 patch-signing.log | cut -c1-180 | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Patch signing::$E"
+          fi
+          exit $rc
 
       - name: Yarn install (llama.rn patches + OpenCL headers)
         working-directory: pocketpal-copy/frontend
