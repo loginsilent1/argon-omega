@@ -12,16 +12,18 @@ if [ "${1:-}" = "--ram" ] && [ -n "${2:-}" ]; then RAM_ARG="--ram-mb $2"; fi
 python3 download_models.py $RAM_ARG --list || true
 python3 download_models.py $RAM_ARG
 
-echo "installing the in-process AI engine (llama-cpp-python)..."
-if python3 -c "import llama_cpp" >/dev/null 2>&1; then
+if [ -x "bin/linux/llama-server" ] || [ -x "bin/macos/llama-server" ]; then
+  echo "found: bundled AI engine (bin/<platform>/llama-server) — no install needed"
+elif python3 -c "import llama_cpp" >/dev/null 2>&1; then
   echo "found: llama_cpp (in-process engine ready)"
 else
+  echo "installing the in-process AI engine (llama-cpp-python)..."
   python3 -m pip install -q llama-cpp-python 2>/dev/null \
-    || echo "note: llama-cpp-python install failed (it may need network + a C++ compiler/CMake). You can retry later inside the app: Models > Install AI engine — or put a llama-server binary in ./bin/."
+    || echo "note: llama-cpp-python install failed (it may need network + a C++ compiler/CMake). You can retry later inside the app: Models > Install AI engine — or put a llama-server binary in ./bin/<your-platform>/ (windows/linux/macos)."
 fi
 
-if command -v llama-server >/dev/null 2>&1; then
-  echo "llama-server found: $(command -v llama-server)"
+if command -v llama-server >/dev/null 2>&1 || [ -x "bin/linux/llama-server" ] || [ -x "bin/macos/llama-server" ]; then
+  echo "llama-server ready (in PATH or bundled under bin/)" 
 else
   echo "note: no llama-server binary in PATH (not needed when llama-cpp-python"
   echo "      installed above). Instant mode runs until an engine is present."

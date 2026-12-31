@@ -1905,22 +1905,40 @@ def _prepare_llama_cpp_lib() -> None:
     """On Android (Chaquopy), llama_cpp loads libllama.so via ctypes from
     its package directory; extracted packages live under the app files
     dir. Point LLAMA_CPP_LIB_PATH at the library so the import finds it.
-    No-op on desktop and once LLAMA_CPP_LIB_PATH is set."""
+    No-op on desktop and once LLAMA_CPP_LIB_PATH is set. Runs before
+    every import check so engine detection on the phone is accurate
+    (the APK always bundles the engine — PocketPal-style)."""
     global _llama_lib_prepped
     if _llama_lib_prepped or os.environ.get("LLAMA_CPP_LIB_PATH"):
         return
     _llama_lib_prepped = True
     try:
+        # 1) Beside the llama_cpp package itself (Chaquopy preserves the
+        #    wheel layout when extracting: llama_cpp/lib/libllama.so).
+        try:
+            import importlib.util
+            spec = importlib.util.find_spec("llama_cpp")
+            if spec is not None and spec.submodule_search_locations:
+                for loc in spec.submodule_search_locations:
+                    libdir = os.path.join(loc, "lib")
+                    if os.path.isfile(os.path.join(libdir, "libllama.so")):
+                        os.environ["LLAMA_CPP_LIB_PATH"] = libdir
+                        return
+        except Exception:
+            pass
+        # 2) Deep walk of the Chaquopy runtime tree — extraction layouts
+        #    nest several levels down, so do not prune by depth.
         base = os.path.join(os.path.dirname(os.path.abspath(HISTORY_DB)), "chaquo")
-        for dirpath, dirnames, filenames in os.walk(base):
+        visited = 0
+        for dirpath, _dirnames, filenames in os.walk(base):
+            visited += 1
+            if visited > 20000:
+                break
             if "libllama.so" in filenames:
                 os.environ["LLAMA_CPP_LIB_PATH"] = dirpath
                 return
-            if dirpath[len(base):].count(os.sep) > 4:
-                dirnames[:] = []
     except Exception:
         pass
-
 
 def _llama_cpp_importable() -> bool:
     """Raw import check for the llama-cpp-python bindings, ignoring the
@@ -2023,6 +2041,10 @@ def _find_llama_bin() -> str | None:
     candidates = [env] if env else []
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     home = os.path.expanduser("~")
+    # Bundled engine shipped inside the PC zip (PocketPal-style: the app
+    # distro carries its own llama-server per platform — no pip install).
+    bundled_sub = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    candidates.append(os.path.join(BASE_DIR, "bin", bundled_sub, exe))
     candidates += [
         os.path.join(BASE_DIR, "bin", exe),
         os.path.join(BASE_DIR, "llama", exe),
@@ -2244,6 +2266,12 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
                 return True, base, None
             except Exception as exc:
                 if not _find_llama_bin():
+                    if sys.platform.startswith("android"):
+                        return False, base, (
+                            f"llama.cpp in-process engine failed to load the model ({exc}). "
+                            "The engine is bundled in the app — restart the app, "
+                            "or try the smaller phone model."
+                        )
                     return False, base, (
                         f"llama.cpp in-process engine failed to load the model ({exc}). "
                         "Try the smaller phone model, or reinstall the engine: "
@@ -2257,6 +2285,12 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
         if not binary:
             if _llama_healthy() and _loaded_file == base:
                 return True, base, None
+            if sys.platform.startswith("android"):
+                return False, base, (
+                    "Model found, but the bundled AI engine could not be started, "
+                    "so the model cannot run yet. Restart the app; if it keeps "
+                    "happening, reinstall Saathi Pal. Until then: instant-mode replies."
+                )
             return False, base, (
                 "Model found, but no AI engine is installed yet, so the model "
                 "cannot run. Open Models and tap 'Install AI engine' (one-tap "
@@ -2881,6 +2915,7 @@ def status_view() -> dict:
         "llama_running": bool(_local_llama is not None or (_llama_proc is not None and _llama_proc.poll() is None)),
         "llama_binary": bool(_find_llama_bin()),
         "llama_cpp_local": _has_llama_cpp(),
+        "is_android": sys.platform.startswith("android"),
         "engine": _engine_kind(_has_llama_cpp(), bool(_find_llama_bin())),
         "engine_install": dict(_engine_install_state),
         "llama_version": _llama_version(),
@@ -4170,7 +4205,7 @@ let enginePollTimer = null;
 function paintEngineCard(s) {
   const card = $('engineCard'); if (!card || !s) return;
   const inst = s.engine_install || {};
-  const hasEngine = !!(s.llama_binary || s.llama_cpp_local);
+  const hasEngine = !!(s.llama_binary || s.llama_cpp_local) || !!s.is_android;  // APK bundles the engine — never prompt to install it
   const needCard = !hasEngine && !!(((s.installed && s.installed.length) || inst.running || inst.error));
   card.classList.toggle('hidden', !needCard);
   if (!needCard) {

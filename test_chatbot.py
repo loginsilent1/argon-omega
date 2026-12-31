@@ -2225,5 +2225,125 @@ class PocketPalLive42Test(unittest.TestCase):
         self.assertEqual(json.loads(body)["source"], "vision")
 
 
+class EngineBundled43Test(unittest.TestCase):
+    """Task #43: the engine ships inside the app (PocketPal-style) — no
+    install step on the APK (bundled via Chaquopy) or the PC zip
+    (bundled bin/<platform>/llama-server)."""
+
+    def test_find_llama_bin_uses_bundled_platform_subdir(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            for sub, plat in [("linux", "linux"), ("macos", "darwin")]:
+                d = os.path.join(td, "bin", sub)
+                os.makedirs(d)
+                exe = os.path.join(d, "llama-server")
+                with open(exe, "w") as fh:
+                    fh.write("fake")
+                orig_base = app.BASE_DIR
+                app.BASE_DIR = td
+                try:
+                    with mock.patch.object(sys, "platform", plat):
+                        with mock.patch.dict(os.environ, {}, clear=False):
+                            os.environ.pop("ARGON_LLAMA_BIN", None)
+                            hit = app._find_llama_bin()
+                        self.assertEqual(hit, exe)
+                finally:
+                    app.BASE_DIR = orig_base
+                os.remove(exe)
+
+    def test_prepare_lib_deep_walk_finds_library(self):
+        with tempfile.TemporaryDirectory() as td:
+            deep = os.path.join(td, "appfiles", "chaquo", "v16", "py313",
+                                "arm64", "site-packages", "llama_cpp", "lib")
+            os.makedirs(deep)
+            with open(os.path.join(deep, "libllama.so"), "wb") as fh:
+                fh.write(b"\x7fELF")
+            orig_db, orig_prepped = app.HISTORY_DB, app._llama_lib_prepped
+            orig_env = os.environ.get("LLAMA_CPP_LIB_PATH")
+            app.HISTORY_DB = os.path.join(td, "appfiles", "chat_history.db")
+            app._llama_lib_prepped = False
+            os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+            try:
+                app._prepare_llama_cpp_lib()
+                self.assertEqual(os.environ.get("LLAMA_CPP_LIB_PATH"), deep)
+            finally:
+                app.HISTORY_DB = orig_db
+                app._llama_lib_prepped = orig_prepped
+                if orig_env is None:
+                    os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+                else:
+                    os.environ["LLAMA_CPP_LIB_PATH"] = orig_env
+
+    def test_prepare_lib_no_crash_when_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_db, orig_prepped = app.HISTORY_DB, app._llama_lib_prepped
+            orig_env = os.environ.get("LLAMA_CPP_LIB_PATH")
+            app.HISTORY_DB = os.path.join(td, "chat_history.db")
+            app._llama_lib_prepped = False
+            os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+            try:
+                app._prepare_llama_cpp_lib()  # must simply do nothing
+                self.assertIsNone(os.environ.get("LLAMA_CPP_LIB_PATH"))
+            finally:
+                app.HISTORY_DB = orig_db
+                app._llama_lib_prepped = orig_prepped
+                if orig_env is None:
+                    os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+                else:
+                    os.environ["LLAMA_CPP_LIB_PATH"] = orig_env
+
+    def test_status_reports_is_android(self):
+        view = app.status_view()
+        self.assertIn("is_android", view)
+        self.assertEqual(view["is_android"], sys.platform.startswith("android"))
+
+    def test_android_engine_messages_say_bundled_not_pip(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "qwen2.5-0.5b-instruct-q4_k_m.gguf"), "wb") as fh:
+                fh.truncate(60_000_000)
+            orig_dir = app.MODELS_DIR
+            app.MODELS_DIR = td
+            try:
+                with mock.patch.object(sys, "platform", "android"), \
+                        mock.patch.object(app, "_has_llama_cpp", lambda: False), \
+                        mock.patch.object(app, "_find_llama_bin", lambda: None), \
+                        mock.patch.object(app, "_llama_healthy", lambda: False):
+                    ok, model_file, msg = app.ensure_llama()
+                self.assertFalse(ok)
+                self.assertIsNotNone(model_file)
+                self.assertIn("bundled", msg)
+                self.assertNotIn("pip install", msg)
+            finally:
+                app.MODELS_DIR = orig_dir
+
+    def test_engine_card_never_shown_on_android_ui(self):
+        self.assertIn("!!s.is_android", app.HTML_PAGE)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "android", "app", "build.gradle"),
+                  encoding="utf-8") as fh:
+            gradle = fh.read()
+        self.assertIn("llama-cpp-python==0.3.32", gradle)  # engine bundled in APK
+
+    def test_setup_scripts_skip_engine_install_when_bundled(self):
+        root = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(root, "setup.bat"), encoding="utf-8") as fh:
+            bat = fh.read()
+        self.assertIn('bin\\windows\\llama-server.exe', bat)
+        with open(os.path.join(root, "setup.sh"), encoding="utf-8") as fh:
+            sh = fh.read()
+        self.assertIn("bin/linux/llama-server", sh)
+        self.assertIn("no install needed", sh)
+
+    def test_workflow_bundles_llama_server_into_pc_zip(self):
+        wf = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               ".github", "workflows", "build-apk.yml"),
+                  encoding="utf-8").read()
+        self.assertIn("bin-win-cpu-x64.zip", wf)
+        self.assertIn("saathi-pal/bin/windows", wf)
+        self.assertIn("saathi-pal/bin/linux", wf)
+        self.assertIn("saathi-pal/bin/macos", wf)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

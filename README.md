@@ -77,6 +77,12 @@ lightweight alternative.
 | `--model qwen35-08b` | Qwen3.5 0.8B Q4_K_M | ~580 MB | 2 GB | newest small Qwen; smarter than the 0.5B |
 | `--model lfm25-vl-450m` | LFM2.5-VL 450M Q4_K_M | ~230 MB | **1 GB** | vision-language tiny model — photo chat works out of the box (mmproj projector included in the download) |
 
+**No engine install:** the PC zip bundles a ready llama.cpp engine for
+Windows/Linux/macOS (`bin/<platform>/llama-server`, found automatically)
+and the Android APK bundles the engine in-process — unzip/open and chat,
+PocketPal-style. (`pip install llama-cpp-python` remains only as a manual
+fallback for Termux/source setups.)
+
 The full in-app catalog (24 models) mirrors PocketPal 1.25.1's own picks —
 Qwen3.5, Gemma 4, LiquidAI LFM2.5/LFM3-VL, SmolVLM, Ternary Bonsai, Phi-4-mini,
 Ministral, Granite, Tiny Aya and more — including **vision (VL) models** whose

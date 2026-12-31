@@ -12,13 +12,19 @@ if "%~1"=="--ram-mb" (
   %PY% download_models.py --phone
 )
 echo.
-echo Installing the AI engine (llama-cpp-python, in-process)...
-%PY% -c "import llama_cpp" >nul 2>nul || %PY% -m pip install llama-cpp-python
-if errorlevel 1 (
-  echo note: engine install failed. Retry inside the app ^(Models -^> Install AI engine^),
-  echo or put llama-server.exe in PATH or in .\bin\  ^(see README.md^).
+set ENGINE_OK=0
+if exist "bin\windows\llama-server.exe" set ENGINE_OK=1
+%PY% -c "import llama_cpp" >nul 2>nul && set ENGINE_OK=1
+if "%ENGINE_OK%"=="0" (
+  echo Installing the AI engine (llama-cpp-python, in-process)...
+  %PY% -m pip install llama-cpp-python
+  if not errorlevel 1 set ENGINE_OK=1
+)
+if "%ENGINE_OK%"=="1" (
+  echo engine ready: bundled llama-server or llama-cpp-python will run the model.
 ) else (
-  echo engine ready: the downloaded model will run in-process.
+  echo note: engine install failed. Retry inside the app ^(Models -^> Install AI engine^),
+  echo or put llama-server.exe in PATH or in .\bin\windows\ ^(see README.md^).
 )
 echo Until an engine is installed the chatbot runs in instant mode ^(greetings / math / facts^).
 echo.

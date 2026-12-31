@@ -126,6 +126,30 @@ jobs:
           cp app.py models_catalog.py download_models.py buddy_commands.py voice.py language.py nepali_date.py requirements.txt README.md setup.sh setup.bat setup_phone.sh start.sh start.bat saathi-pal/
           cp -r kbdata assets saathi-pal/
           touch saathi-pal/models/.gitkeep
+          # Bundle a ready llama.cpp engine per platform (PocketPal-style:
+          # unzip and chat — no pip engine install). Only llama-server and
+          # its shared libraries are kept, not the whole tool bundle.
+          LLAMA_TAG=b13866
+          BASE="https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG"
+          mkdir -p dl/win dl/linux dl/macos saathi-pal/bin/windows saathi-pal/bin/linux saathi-pal/bin/macos
+          curl -fsSL -o dl/win.zip "$BASE/llama-$LLAMA_TAG-bin-win-cpu-x64.zip"
+          unzip -q dl/win.zip -d dl/win
+          SRV=$(find dl/win -name 'llama-server.exe' -type f | head -1)
+          cp "$SRV" saathi-pal/bin/windows/
+          find "$(dirname "$SRV")" -maxdepth 1 -name '*.dll' -exec cp {} saathi-pal/bin/windows/ \;
+          curl -fsSL -o dl/linux.tar.gz "$BASE/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz"
+          tar xzf dl/linux.tar.gz -C dl/linux
+          SRV=$(find dl/linux -name 'llama-server' -type f | head -1)
+          cp "$SRV" saathi-pal/bin/linux/
+          find "$(dirname "$SRV")" -maxdepth 1 -name '*.so' -exec cp {} saathi-pal/bin/linux/ \;
+          curl -fsSL -o dl/macos.tar.gz "$BASE/llama-$LLAMA_TAG-bin-macos-arm64.tar.gz"
+          tar xzf dl/macos.tar.gz -C dl/macos
+          SRV=$(find dl/macos -name 'llama-server' -type f | head -1)
+          cp "$SRV" saathi-pal/bin/macos/
+          find "$(dirname "$SRV")" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' \) -exec cp {} saathi-pal/bin/macos/ \;
+          chmod +x saathi-pal/bin/linux/llama-server saathi-pal/bin/macos/llama-server
+          rm -rf dl
+          ls -la saathi-pal/bin/windows saathi-pal/bin/linux saathi-pal/bin/macos
           zip -qr saathi-pal-pc.zip saathi-pal
           ls -la saathi-pal-pc.zip
 
