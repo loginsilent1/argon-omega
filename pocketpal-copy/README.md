@@ -35,6 +35,13 @@ pocketpal-copy/
 React Native expects `android/` + `ios/` beside `package.json`, so the
 split above is for browsing/diffing; the build script copies them back.
 
+## CI-built native APK
+
+`saathi-pal-native.apk` on the rolling `edition-latest` release is this
+exact source built by GitHub Actions (Node 22 + Yarn 1.22 + JDK 21 +
+Android SDK 37/NDK 27.3), signed with our stable Saathi Pal key so it
+installs as an update, arm64-v8a only.
+
 ## Build (Android)
 
 Requirements: Node.js 18+, Yarn, Android Studio (SDK + NDK).

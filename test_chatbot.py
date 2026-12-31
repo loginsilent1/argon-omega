@@ -2612,5 +2612,29 @@ class PocketPalCopy49Test(unittest.TestCase):
         self.assertIn("Build PocketPal source copy zip", wf)
 
 
+
+class PocketPalNative50Test(unittest.TestCase):
+    """Task #50: CI builds the real PocketPal native APK from
+    pocketpal-copy/ (llama.rn engine), stable-signed with the Saathi
+    Pal key so it installs as an update — no uninstall needed."""
+
+    def test_workflow_has_native_build_job(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            ".github/workflows/build-apk.yml")
+        with open(path, encoding="utf-8") as fh:
+            wf = fh.read()
+        self.assertIn("build-pocketpal-native:", wf)
+        self.assertIn("yarn install --frozen-lockfile", wf)
+        self.assertIn("yarn build:android", wf)
+        self.assertIn("saathi-pal-native.apk", wf)
+        self.assertIn("android/signing/saathi.keystore", wf)
+        self.assertIn("ndk;27.3.13750724", wf)
+
+    def test_readme_links_native_apk(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn("saathi-pal-native.apk", fh.read())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

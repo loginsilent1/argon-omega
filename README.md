@@ -23,7 +23,7 @@ The root app above is unchanged; run the edition with
 Engine problems? Open **Models → Diagnose engine** — it runs live probes (bundled binary, in-process import, server log) and shows the exact error. **Restart engine** retries the load.
 
 Ready-built downloads (rebuilt automatically on every push):
-[PocketPal-style edition APK](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal.apk) · [PocketPal-style edition PC zip](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal-pc.zip)
+[PocketPal-style edition APK](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal.apk) · [PocketPal-style edition PC zip](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal-pc.zip) · [Native PocketPal APK (real PocketPal build)](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-native.apk)
 (same app id + signing key as the original APK, so it installs as an update).
 
 ## Quick start

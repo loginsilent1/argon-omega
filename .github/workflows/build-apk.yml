@@ -330,3 +330,92 @@ jobs:
           msg = "%0A".join(l.replace("%", "%25") for l in lines)
           print(f"::notice title=APK engine check::{msg}")
           PYEOF
+
+  build-pocketpal-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Node 22 (PocketPal engines >=22.21)
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Enable Corepack (Yarn 1.22 per packageManager pin)
+        run: corepack enable
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37 + NDK 27.3
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-37 platforms;android-36 build-tools;37.0.0 ndk;27.3.13750724
+
+      - name: Assemble RN layout and patch signing (stable key, arm64-only)
+        run: |
+          cp -r pocketpal-copy/backend/android pocketpal-copy/frontend/android
+          python3 - <<'PYEOF'
+          pw = ""
+          for line in open("android/gradle.properties", encoding="utf-8"):
+              if line.startswith("SAATHI_KEYSTORE_PASSWORD="):
+                  pw = line.split("=", 1)[1].strip()
+          assert pw, "stable keystore password property not found"
+          p = "pocketpal-copy/frontend/android/app/build.gradle"
+          s = open(p, encoding="utf-8").read()
+          old_sig = """            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'"""
+          new_sig = ("            storeFile file('../../../../android/signing/saathi.keystore')\n"
+                     f"            storePassword '{pw}'\n"
+                     "            keyAlias 'saathi'\n"
+                     f"            keyPassword '{pw}'")
+          assert s.count(old_sig) == 1, "signing block anchor missing"
+          s = s.replace(old_sig, new_sig)
+          assert s.count('abiFilters "arm64-v8a", "x86_64"') == 1
+          s = s.replace('abiFilters "arm64-v8a", "x86_64"', 'abiFilters "arm64-v8a"')
+          assert s.count("versionCode 163") == 1
+          s = s.replace("versionCode 163", 'versionCode (System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 163)')
+          open(p, "w", encoding="utf-8").write(s)
+          print("native build patched: stable signing, arm64-only, run-number versionCode")
+          PYEOF
+
+      - name: Yarn install (llama.rn patches + OpenCL headers)
+        working-directory: pocketpal-copy/frontend
+        run: yarn install --frozen-lockfile
+
+      - name: Build native APK (gradle assembleProdDebug)
+        working-directory: pocketpal-copy/frontend
+        run: yarn build:android
+
+      - name: Rename native APK and print fingerprint
+        run: |
+          APK=$(ls pocketpal-copy/frontend/android/app/build/outputs/apk/prod/debug/*.apk | head -1)
+          cp "$APK" saathi-pal-native.apk
+          ls -la saathi-pal-native.apk
+          SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner "$ANDROID_SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort | tail -1)
+          if [ -n "$SIGNER" ]; then
+            FP=$("$SIGNER" verify --print-certs saathi-pal-native.apk 2>/dev/null | grep -i "SHA-256" | head -1)
+            echo "::notice title=Native APK signing::$FP"
+          fi
+
+      - name: Publish native APK to the rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: edition-latest
+          name: Saathi Pal PocketPal-style edition (latest build)
+          prerelease: true
+          body: |
+            PocketPal-style edition of Saathi Pal (the repo's saathi-pal-pocketpal/ folder: frontend/ + backend/), rebuilt automatically on every push.
+            APK: saathi-pal-pocketpal.apk — same app id and signing key as the original Saathi Pal APK, so installing it updates/replaces the original app (and vice versa).
+            PC zip: saathi-pal-pocketpal-pc.zip — unzip, run start.bat (Windows) or ./start.sh (Mac/Linux), then open http://127.0.0.1:8080. The llama.cpp engine is bundled under backend/bin/<platform>/, so there is no engine install step; download a model from the in-app Models page.
+            Source copy: pocketpal-copy.zip — the full PocketPal frontend + backend source (MIT, a-ghorbani/pocketpal-ai), rebranded Saathi Pal. See pocketpal-copy/README.md in the repo to build it (Node/Yarn + Android Studio).
+            Native APK: saathi-pal-native.apk — the real PocketPal React Native app built from pocketpal-copy/ source (llama.rn engine), signed with the stable Saathi Pal key so it installs as an update over the Python APK.
+          files: saathi-pal-native.apk
