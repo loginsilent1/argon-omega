@@ -137,10 +137,20 @@ jobs:
         if: always()
         run: |
           python3 - <<'PYEOF'
-          import zipfile
+          import io, zipfile
           try:
               z = zipfile.ZipFile("android/app/build/outputs/apk/debug/app-debug.apk")
-              hits = [n for n in z.namelist() if "llama" in n.lower()]
+              hits = []
+              for name in z.namelist():
+                  low = name.lower()
+                  if "llama" in low:
+                      hits.append(name)
+                  elif low.endswith(".zip"):
+                      try:
+                          inner = zipfile.ZipFile(io.BytesIO(z.read(name)))
+                          hits += [f"{name}!/{n}" for n in inner.namelist() if "llama" in n.lower()]
+                      except Exception:
+                          pass
               for h in hits[:20]:
                   print(f"::notice title=APK llama file::{h}")
               print(f"::notice title=APK llama check::{len(hits)} llama paths in APK")
