@@ -354,9 +354,17 @@ jobs:
           java-version: '21'
 
       - name: Set up Android SDK 37 + NDK 27.3
-        uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools platforms;android-37 platforms;android-36 build-tools;37.0.0 ndk;27.3.13750724
+        run: |
+          set +e
+          echo "::notice title=SDK::ANDROID_HOME=$ANDROID_HOME sdkmanager=$(sdkmanager --version 2>&1 | head -1)"
+          yes | sdkmanager --licenses >/dev/null 2>&1
+          for pkg in "platform-tools" "platforms;android-37" "platforms;android-36" "build-tools;37.0.0" "ndk;27.3.13750724" "cmake;3.22.1"; do
+            out=$(sdkmanager "$pkg" 2>&1 | tail -3)
+            echo "::notice title=SDK pkg::[$pkg] $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+          done
+          echo "::notice title=SDK installed::$(sdkmanager --list_installed 2>&1 | grep -E 'build-tools|ndk|platforms' | head -12 | tr '\n' ' ' | cut -c1-280)"
+          test -d "$ANDROID_HOME/platforms/android-37"
+          test -d "$ANDROID_HOME/ndk/27.3.13750724"
 
       - name: Assemble RN layout and patch signing (stable key, arm64-only)
         run: |
@@ -392,8 +400,22 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Build native APK (gradle assembleProdDebug)
-        working-directory: pocketpal-copy/frontend
-        run: yarn build:android
+        run: |
+          cd pocketpal-copy/frontend
+          set +e
+          yarn build:android 2>&1 | tee "$GITHUB_WORKSPACE/native-build.log"
+          rc=${PIPESTATUS[0]}
+          exit $rc
+
+      - name: Report native build failure lines
+        if: failure()
+        run: |
+          if [ -f native-build.log ]; then
+            E=$(tail -50 native-build.log | cut -c1-180 | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Native build tail::$E"
+          else
+            echo "::error title=Native build::native-build.log not found"
+          fi
 
       - name: Rename native APK and print fingerprint
         run: |
