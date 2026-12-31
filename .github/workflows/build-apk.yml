@@ -5,6 +5,9 @@ on:
     branches: [arena/408de1bf-argon-omega]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -80,3 +83,20 @@ jobs:
           name: saathi-pal-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Rename APK for release
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk saathi-pal.apk
+
+      - name: Publish APK to the rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Saathi Pal APK (latest build)
+          prerelease: true
+          body: |
+            Latest Saathi Pal Android APK, rebuilt automatically on every push.
+            arm64-v8a phones, Android 7+ (API 24+). Debug-signed: allow installs
+            from unknown sources. Contains the full Saathi Pal app (instant-mode
+            replies + knowledge base inside the APK; full on-device AI via the
+            Termux/PC paths in the repo).
+          files: saathi-pal.apk
