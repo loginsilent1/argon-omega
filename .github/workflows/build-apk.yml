@@ -133,27 +133,36 @@ jobs:
             on a phone, see setup_phone.sh in the repo.
           files: saathi-pal-pc.zip
 
-      - name: List llama engine files in the APK
+      - name: Inspect APK contents (engine bundling check)
         if: always()
         run: |
           python3 - <<'PYEOF'
           import io, zipfile
           try:
               z = zipfile.ZipFile("android/app/build/outputs/apk/debug/app-debug.apk")
+              names = z.namelist()
+              print(f"::notice title=APK structure::{len(names)} entries")
               hits = []
-              for name in z.namelist():
+              for name in names:
                   low = name.lower()
                   if "llama" in low:
                       hits.append(name)
-                  elif low.endswith(".zip"):
-                      try:
-                          inner = zipfile.ZipFile(io.BytesIO(z.read(name)))
-                          hits += [f"{name}!/{n}" for n in inner.namelist() if "llama" in n.lower()]
-                      except Exception:
-                          pass
-              for h in hits[:20]:
+                      continue
+                  try:
+                      inner = zipfile.ZipFile(io.BytesIO(z.read(name)))
+                      hits += [f"{name}!/{n}" for n in inner.namelist() if "llama" in n.lower()]
+                  except Exception:
+                      pass
+              for h in hits[:15]:
                   print(f"::notice title=APK llama file::{h}")
               print(f"::notice title=APK llama check::{len(hits)} llama paths in APK")
+              libs = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
+              print(f"::notice title=APK native libs::{len(libs)} .so entries")
+              for n in libs[:25]:
+                  print(f"::notice title=APK lib::{n}")
+              chaq = [n for n in names if n.startswith("assets/chaquo")][:25]
+              for n in chaq:
+                  print(f"::notice title=APK chaquo entry::{n}")
           except Exception as e:
-              print(f"::warning title=APK llama check::{e}")
+              print(f"::warning title=APK inspect::{e}")
           PYEOF
