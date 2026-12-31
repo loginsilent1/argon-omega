@@ -38,7 +38,7 @@ chaquopy {
         version = "3.13"
         pip {
             // Android arm64 wheels live on Flet's index, not PyPI.
-            options("--extra-index-url", "https://pypi.flet.dev/simple")
+            options("--extra-index-url", "https://pypi.flet.dev")
             install("llama-cpp-python==0.3.32")
         }
         // llama_cpp dlopens libllama.so from its package dir via ctypes,
