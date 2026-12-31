@@ -2565,5 +2565,52 @@ class PocketPalEngine48Test(unittest.TestCase):
         self.assertIn("saathi-pal-pocketpal-edition/pocketpal-engine", wf)
 
 
+
+class PocketPalCopy49Test(unittest.TestCase):
+    """Task #49: ALL PocketPal frontend+backend source copied into
+    pocketpal-copy/ (MIT, attributed), rebranded Saathi Pal, and
+    published as pocketpal-copy.zip by CI."""
+
+    def _root(self, rel):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel)
+
+    def test_frontend_and_backend_copied(self):
+        base = self._root("pocketpal-copy")
+        for rel in ["frontend/package.json", "frontend/src", "frontend/App.tsx",
+                    "frontend/app.json", "frontend/yarn.lock",
+                    "backend/android/app/build.gradle", "backend/ios",
+                    "LICENSE", "README.md", "build-android.sh"]:
+            self.assertTrue(os.path.exists(os.path.join(base, rel)), rel)
+        with open(os.path.join(base, "LICENSE"), encoding="utf-8") as fh:
+            lic = fh.read()
+        self.assertIn("MIT License", lic)
+        self.assertIn("Asghar Ghorbani", lic)
+
+    def test_rebranded_saathi_pal(self):
+        base = self._root("pocketpal-copy")
+        with open(os.path.join(base, "frontend/app.json"),
+                  encoding="utf-8") as fh:
+            self.assertIn("Saathi Pal", fh.read())
+        with open(os.path.join(base, "frontend/package.json"),
+                  encoding="utf-8") as fh:
+            self.assertIn('"name": "saathi-pal"', fh.read())
+        with open(os.path.join(
+                base, "backend/android/app/src/main/res/values/strings.xml"),
+                encoding="utf-8") as fh:
+            self.assertIn("Saathi Pal", fh.read())
+        with open(os.path.join(base, "backend/android/app/build.gradle"),
+                  encoding="utf-8") as fh:
+            gradle = fh.read()
+        self.assertIn('applicationId "com.saathipal.app"', gradle)
+        self.assertNotIn('applicationId "com.pocketpalai"', gradle)
+
+    def test_workflow_publishes_source_zip(self):
+        with open(self._root(".github/workflows/build-apk.yml"),
+                  encoding="utf-8") as fh:
+            wf = fh.read()
+        self.assertIn("pocketpal-copy.zip", wf)
+        self.assertIn("Build PocketPal source copy zip", wf)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

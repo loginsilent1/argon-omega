@@ -274,6 +274,31 @@ jobs:
             saathi-pal-pocketpal.apk
             saathi-pal-pocketpal-pc.zip
 
+      - name: Build PocketPal source copy zip
+        run: |
+          test -f pocketpal-copy/frontend/package.json
+          test -d pocketpal-copy/frontend/src
+          test -f pocketpal-copy/backend/android/app/build.gradle
+          test -d pocketpal-copy/backend/ios
+          test -f pocketpal-copy/LICENSE
+          grep -q "Saathi Pal" pocketpal-copy/frontend/app.json
+          rm -f pocketpal-copy.zip
+          zip -qr pocketpal-copy.zip pocketpal-copy
+          ls -la pocketpal-copy.zip
+
+      - name: Publish PocketPal source copy to the rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: edition-latest
+          name: Saathi Pal PocketPal-style edition (latest build)
+          prerelease: true
+          body: |
+            PocketPal-style edition of Saathi Pal (the repo's saathi-pal-pocketpal/ folder: frontend/ + backend/), rebuilt automatically on every push.
+            APK: saathi-pal-pocketpal.apk — same app id and signing key as the original Saathi Pal APK, so installing it updates/replaces the original app (and vice versa).
+            PC zip: saathi-pal-pocketpal-pc.zip — unzip, run start.bat (Windows) or ./start.sh (Mac/Linux), then open http://127.0.0.1:8080. The llama.cpp engine is bundled under backend/bin/<platform>/, so there is no engine install step; download a model from the in-app Models page.
+            Source copy: pocketpal-copy.zip — the full PocketPal frontend + backend source (MIT, a-ghorbani/pocketpal-ai), rebranded Saathi Pal. See pocketpal-copy/README.md in the repo to build it (Node/Yarn + Android Studio).
+          files: pocketpal-copy.zip
+
       - name: Inspect APK contents (engine bundling check)
         if: always()
         run: |
