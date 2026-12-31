@@ -138,31 +138,29 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import io, zipfile
+          lines = []
           try:
               z = zipfile.ZipFile("android/app/build/outputs/apk/debug/app-debug.apk")
               names = z.namelist()
-              print(f"::notice title=APK structure::{len(names)} entries")
-              hits = []
+              lines.append(f"APK entries: {len(names)}")
+              llama_all = []
               for name in names:
-                  low = name.lower()
-                  if "llama" in low:
-                      hits.append(name)
-                      continue
                   try:
                       inner = zipfile.ZipFile(io.BytesIO(z.read(name)))
-                      hits += [f"{name}!/{n}" for n in inner.namelist() if "llama" in n.lower()]
+                      llama_all += [f"{name}!/{n}" for n in inner.namelist() if "llama" in n.lower()]
                   except Exception:
                       pass
-              for h in hits[:15]:
-                  print(f"::notice title=APK llama file::{h}")
-              print(f"::notice title=APK llama check::{len(hits)} llama paths in APK")
+              lines.append(f"llama paths in archives: {len(llama_all)}")
+              so_hits = [h for h in llama_all if h.lower().endswith(".so")]
+              lines.append(f"llama .so files: {len(so_hits)}")
+              for h in so_hits[:10]:
+                  lines.append(f"  SO: {h}")
               libs = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
-              print(f"::notice title=APK native libs::{len(libs)} .so entries")
-              for n in libs[:25]:
-                  print(f"::notice title=APK lib::{n}")
-              chaq = [n for n in names if n.startswith("assets/chaquo")][:25]
-              for n in chaq:
-                  print(f"::notice title=APK chaquo entry::{n}")
+              lines.append(f"lib/ .so entries: {len(libs)}")
+              for n in libs[:20]:
+                  lines.append(f"  LIB: {n}")
           except Exception as e:
-              print(f"::warning title=APK inspect::{e}")
+              lines.append(f"inspect failed: {e}")
+          msg = "%0A".join(l.replace("%", "%25") for l in lines)
+          print(f"::notice title=APK engine check::{msg}")
           PYEOF
