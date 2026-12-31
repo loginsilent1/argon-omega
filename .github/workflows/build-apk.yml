@@ -53,6 +53,17 @@ jobs:
           echo "gradle exit: ${PIPESTATUS[0]}" | tee -a ../build.log
           tail -120 ../build.log
 
+      - name: Print APK signing fingerprint
+        run: |
+          APK=$(ls android/app/build/outputs/apk/debug/*.apk 2>/dev/null | head -1)
+          SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner "$ANDROID_SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort | tail -1)
+          if [ -n "$APK" ] && [ -n "$SIGNER" ]; then
+            FP=$("$SIGNER" verify --print-certs "$APK" 2>/dev/null | grep -i "SHA-256" | head -1)
+            echo "::notice title=APK signing::$FP"
+          else
+            echo "::notice title=APK signing::apksigner/APK not found (fingerprint unavailable)"
+          fi
+
       - name: Report build log as annotations
         if: always()
         run: |

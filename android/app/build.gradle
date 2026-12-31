@@ -10,16 +10,37 @@ android {
         applicationId "com.saathipal.app"
         minSdk 24
         targetSdk 34
-        versionCode 1
+        versionCode (System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 1)
         versionName "1.0"
         ndk {
             abiFilters 'arm64-v8a'
         }
     }
 
+    signingConfigs {
+        // Stable sideload signing key. CI debug builds used to mint a fresh
+        // debug key on every runner, so Android refused each new APK over
+        // the installed app ("conflicts with existing app" / can't install).
+        // The keystore in android/signing/ (password in gradle.properties)
+        // signs every build the same way, so updates install in place.
+        // It is a public-repo key: it guarantees update continuity for this
+        // personal sideloaded app; distribution stays via this repo.
+        stable {
+            def ksPath = System.getenv("SAATHI_KEYSTORE") ?: "${rootDir}/signing/saathi.keystore"
+            storeFile = file(ksPath)
+            storePassword = System.getenv("SAATHI_KEYSTORE_PASSWORD") ?: (project.findProperty("SAATHI_KEYSTORE_PASSWORD") ?: "")
+            keyAlias = "saathi"
+            keyPassword = System.getenv("SAATHI_KEYSTORE_PASSWORD") ?: (project.findProperty("SAATHI_KEYSTORE_PASSWORD") ?: "")
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.getByName("stable")
+        }
         release {
             minifyEnabled false
+            signingConfig signingConfigs.getByName("stable")
         }
     }
 

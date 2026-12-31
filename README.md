@@ -46,9 +46,16 @@ python3 app.py             # http://127.0.0.1:8080
 Python app via Chaquopy: it starts the Saathi Pal server inside the APK
 (on `127.0.0.1:18080`, chats/models in the app's private storage) and
 shows it full-screen in a WebView. GitHub Actions builds it on every
-push to this branch (`.github/workflows/build-apk.yml`) — download the
-`saathi-pal-apk` artifact from the run, or build locally with
+push to this branch (`.github/workflows/build-apk.yml`) — download
+`saathi-pal.apk` from the rolling `android-latest` release (on the phone,
+download the **.apk**, not the PC zip), or build locally with
 `cd android && gradle assembleDebug` (needs JDK 17 + Android SDK 34).
+
+Every APK is signed with the stable key in `android/signing/`, so new
+builds install **over** the old app like a normal update. (Builds from
+before 2026-12-31 were signed with one-off CI debug keys — if Android
+says it can't install an update, uninstall Saathi Pal once, install the
+fresh APK, and updates will work in place from then on.)
 
 The APK **bundles the llama.cpp engine** (`llama-cpp-python` via
 Chaquopy's pip block, Python 3.13 — see `android/app/build.gradle`), so
