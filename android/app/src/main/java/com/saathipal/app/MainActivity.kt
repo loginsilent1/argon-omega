@@ -35,7 +35,7 @@ class MainActivity : Activity() {
                 val py = Python.getInstance()
                 val dir = filesDir
                 File(dir, "models").mkdirs()
-                val environ: PyObject = py.getModule("os").get("environ")
+                val environ: PyObject = py.getModule("os").get("environ")!!
                 fun setEnv(key: String, value: String) {
                     environ.callAttr("__setitem__", key, value)
                 }
