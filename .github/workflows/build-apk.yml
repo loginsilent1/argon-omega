@@ -64,6 +64,8 @@ jobs:
               [ -n "$E" ] && echo "::error title=Kotlin errors::$E"
               G=$(grep -E "e: file|error:|FAILED" build.log | head -40 | esc)
               [ -n "$G" ] && echo "::error title=Error lines::$G"
+              P=$(grep -E "ERROR:|Could not find|No matching distribution|Failed building|subprocess-exited-with-error|ResolutionImpossible|Ignored the following" build.log | head -25 | esc)
+              [ -n "$P" ] && echo "::error title=Pip errors::$P"
               W=$(grep -A 12 "What went wrong" build.log | head -15 | esc)
               [ -n "$W" ] && echo "::error title=What went wrong::$W"
             else
