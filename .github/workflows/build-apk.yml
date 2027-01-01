@@ -367,6 +367,19 @@ jobs:
           test -d "$ANDROID_HOME/platforms/android-37"
           test -d "$ANDROID_HOME/ndk/27.3.13750724"
 
+      - name: Cache Gradle dependencies (native job)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-native-${{ runner.os }}-${{ hashFiles('pocketpal-copy/frontend/yarn.lock', 'pocketpal-copy/backend/android/gradle/wrapper/gradle-wrapper.properties', 'pocketpal-copy/backend/android/app/build.gradle', 'pocketpal-copy/backend/android/build.gradle') }}
+          restore-keys: |
+            gradle-native-${{ runner.os }}-
+
+      - name: Set up ccache (upstream PocketPal setup)
+        uses: ./.github/actions/setup-ccache
+
       - name: Assemble RN layout and patch signing (stable key, arm64-only)
         run: |
           cp -r pocketpal-copy/backend/android pocketpal-copy/frontend/android

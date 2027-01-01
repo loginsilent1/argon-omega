@@ -2636,6 +2636,34 @@ class PocketPalNative50Test(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             self.assertIn("saathi-pal-native.apk", fh.read())
 
+    def test_component_name_matches_app_json(self):
+        """Regression (#51): index.js registers app.json's `name` via
+        AppRegistry, so MainActivity.getMainComponentName() must return
+        the identical string. A mismatch (JS 'Saathi Pal' vs native
+        'PocketPal') crashed the built APK on launch with
+        'Invariant Violation: "PocketPal" has not been registered'."""
+        root = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(root, "pocketpal-copy", "frontend",
+                               "app.json"), encoding="utf-8") as fh:
+            app_name = json.load(fh)["name"]
+        with open(os.path.join(root, "pocketpal-copy", "backend", "android",
+                               "app", "src", "main", "java", "com",
+                               "pocketpalai", "MainActivity.kt"),
+                  encoding="utf-8") as fh:
+            kt = fh.read()
+        self.assertEqual(app_name, "SaathiPal")
+        self.assertIn('getMainComponentName(): String = "%s"' % app_name, kt)
+
+    def test_workflow_caches_native_build(self):
+        """#51: cold native builds take ~80 min; cache Gradle deps and
+        ccache (upstream's own setup) so iteration runs are fast."""
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            ".github/workflows/build-apk.yml")
+        with open(path, encoding="utf-8") as fh:
+            wf = fh.read()
+        self.assertIn("./.github/actions/setup-ccache", wf)
+        self.assertIn("gradle-native-", wf)
+
     def test_database_model_sources_present(self):
         """Regression (#50): the root .gitignore `models/` pattern once
         swallowed pocketpal-copy/frontend/src/database/models/*, so the
