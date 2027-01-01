@@ -230,7 +230,7 @@ jobs:
           python3 - <<'PYEOF'
           p = "android/app/src/main/python/app.py"
           s = open(p, encoding="utf-8").read()
-          for old, new in [("#10a37f", "#dc143c"), ("#33503f", "#4d1626"), ("#9fe8c8", "#ff8fa3"), ("background:#141414", "background:#10131f"), ("background:#000000", "background:#0a0d18"), ("<title>Saathi Pal — offline AI chat</title>", "<title>Saathi Pal — Saathi Pal-style edition</title>")]:
+          for old, new in [("#10a37f", "#dc143c"), ("#33503f", "#4d1626"), ("#9fe8c8", "#ff8fa3"), ("background:#141414", "background:#10131f"), ("background:#000000", "background:#0a0d18"), ("<title>Saathi Pal — offline AI chat</title>", "<title>Saathi Pal — edition</title>")]:
               s = s.replace(old, new).replace(old.upper(), new)
           open(p, "w", encoding="utf-8").write(s)
           print("edition app.py rebranded for the APK fallback page")
@@ -257,6 +257,9 @@ jobs:
       - name: Build Saathi Pal-style edition PC zip
         run: |
           ED=saathi-pal-edition
+          rm -rf ed-src dl
+          cp -r $ED ed-src
+          ED=ed-src
           rm -rf saathi-pal-edition dl
           mkdir -p saathi-pal-edition/backend/models saathi-pal-edition/backend/bin/windows saathi-pal-edition/backend/bin/linux saathi-pal-edition/backend/bin/macos
           cp -r $ED/frontend saathi-pal-edition/frontend
