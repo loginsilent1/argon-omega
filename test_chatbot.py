@@ -2526,6 +2526,20 @@ class PocketPalEngine48Test(unittest.TestCase):
             self._root("pocketpal-engine/arm64-v8a/libc++_shared.so")))
         self.assertTrue(os.path.isfile(self._root("pocketpal-engine/ENGINE.md")))
 
+    def test_workflow_refreshes_engine_from_native_apk(self):
+        """Task #52: the build-apk job runs after the native job and
+        copies librnllama.so/libc++_shared.so out of the newest
+        saathi-pal-native.apk (edition-latest) before bundling, so the
+        main APK always ships the engine from the current native build.
+        The committed PocketPal 1.25.1 copies remain the fallback."""
+        path = self._root(".github/workflows/build-apk.yml")
+        with open(path, encoding="utf-8") as fh:
+            wf = fh.read()
+        self.assertIn("needs: build-pocketpal-native", wf)
+        self.assertIn("Refresh PocketPal engine from newest native APK", wf)
+        self.assertIn("releases/download/edition-latest/saathi-pal-native.apk", wf)
+        self.assertIn("librnllama.so", wf)
+
     def test_prepare_prefers_pocketpal_engine_dir(self):
         with tempfile.TemporaryDirectory() as td:
             pp = os.path.join(td, "pocketpal")

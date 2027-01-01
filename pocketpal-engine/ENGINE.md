@@ -31,6 +31,22 @@ we deliberately copy only the universal baseline build.
   `backend/bin/`). The folder is included so the exact PocketPal engine
   travels with every package and can be inspected/reused on-device.
 
+## Refresh from the native PocketPal build (task #52)
+
+CI's `build-apk` job now runs **after** `build-pocketpal-native`
+(`needs:`) and, before bundling, downloads the just-published
+`saathi-pal-native.apk` from the `edition-latest` release and copies
+its `lib/arm64-v8a/librnllama.so` + `libc++_shared.so` over the files
+in `arm64-v8a/` above. So every Saathi Pal APK/zip ships the exact
+engine library from the current native PocketPal build. The committed
+copies in git (PocketPal 1.25.1 release builds) remain as fallback if
+the download/extraction fails, and stay the source of truth for local
+runs. Note the native APK is a **debug-variant** build
+(`assembleProdDebug`), so its `librnllama.so` is compiled without
+release optimizations — functionally identical (same llama.rn/llama.cpp
+version, same exported C API) but slower than PocketPal's official
+release build.
+
 ## Provenance / licensing
 
 Extracted from PocketPal 1.25.1 for this personal sideload project at the

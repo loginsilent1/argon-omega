@@ -11,9 +11,47 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    needs: build-pocketpal-native
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Refresh PocketPal engine from newest native APK
+        run: |
+          set +e
+          echo "::notice title=Engine refresh::copying librnllama.so out of the just-built saathi-pal-native.apk (edition-latest)"
+          mkdir -p /tmp/native-apk
+          if curl -fsSL --retry 3 -o /tmp/native-apk/saathi-pal-native.apk "https://github.com/${{ github.repository }}/releases/download/edition-latest/saathi-pal-native.apk"; then
+            python3 - <<'PYEOF'
+          import os
+          import zipfile
+          apk = "/tmp/native-apk/saathi-pal-native.apk"
+          out = "pocketpal-engine/arm64-v8a"
+          z = zipfile.ZipFile(apk)
+          wanted = {}
+          for n in z.namelist():
+              base = os.path.basename(n)
+              if n.startswith("lib/arm64-v8a/") and base in ("librnllama.so", "libc++_shared.so"):
+                  wanted[base] = n
+          print("native apk engine libs:", wanted)
+          for base, name in wanted.items():
+              data = z.read(name)
+              assert data[:4] == b"\x7fELF", base + " is not an ELF"
+              tmp = os.path.join(out, base + ".new")
+              with open(tmp, "wb") as fh:
+                  fh.write(data)
+              os.replace(tmp, os.path.join(out, base))
+              print("engine refreshed: %s (%d bytes)" % (base, len(data)))
+          if "librnllama.so" not in wanted:
+              print("librnllama.so NOT in native APK - keeping committed engine")
+          PYEOF
+            if [ $? -ne 0 ]; then
+              echo "::warning title=Engine refresh::extraction failed; committed engine may be partially refreshed"
+            fi
+          else
+            echo "::warning title=Engine refresh::native APK download failed; keeping committed engine"
+          fi
+          echo "::notice title=Engine refresh::bundling librnllama.so=$(stat -c%s pocketpal-engine/arm64-v8a/librnllama.so) bytes, libc++_shared.so=$(stat -c%s pocketpal-engine/arm64-v8a/libc++_shared.so) bytes"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
