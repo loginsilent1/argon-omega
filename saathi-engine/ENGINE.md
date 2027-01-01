@@ -1,4 +1,4 @@
-# PocketPal engine (copied into Saathi Pal)
+# Saathi Pal engine (copied from PocketPal)
 
 The files in `arm64-v8a/` are the AI engine **copied out of the PocketPal
 1.25.1 APK** (`PocketPal 1.25.1.apk+`, split bundle — taken from
@@ -25,7 +25,7 @@ we deliberately copy only the universal baseline build.
   used, loading falls back to the llama-cpp-python wheel library.
   Opt out with `ARGON_NO_POCKETPAL_ENGINE=1`.
 - **PC zip**: both zips (`saathi-pal-pc.zip`, edition zip) now also carry
-  this `pocketpal-engine/` folder. Note these are **Android arm64**
+  this `saathi-engine/` folder. Note these are **Android arm64**
   libraries — on a PC they don't run; the PC zip's actual engine remains
   the bundled per-platform `llama-server` under `bin/` (or
   `backend/bin/`). The folder is included so the exact PocketPal engine

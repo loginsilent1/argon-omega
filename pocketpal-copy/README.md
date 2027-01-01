@@ -7,7 +7,7 @@ PocketPal is built on llama.cpp / llama.rn (MIT) and used here with
 attribution; PocketPal trademark belongs to its owner.
 
 This folder is separate from our Python web edition in
-[`../saathi-pal-pocketpal/`](../saathi-pal-pocketpal/) (unchanged). This
+[`../saathi-pal-edition/`](../saathi-pal-edition/) (unchanged). This
 one is the real React Native app source, for building a native
 PocketPal-style Saathi Pal with the full PocketPal feature set
 (chat, pals/personas, model browser, voice, tools…).
@@ -69,4 +69,4 @@ Original PocketPal engine note: the native engine PocketPal uses
 (llama.rn → llama.cpp) comes from npm dependencies at build time
 (`llama.rn` in `package.json`, patched via `patches/`). Separately, our
 Python APKs/zips carry the extracted PocketPal engine library — see
-[`../pocketpal-engine/ENGINE.md`](../pocketpal-engine/ENGINE.md).
+[`../saathi-engine/ENGINE.md`](../saathi-engine/ENGINE.md).

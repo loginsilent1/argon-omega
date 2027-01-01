@@ -4,7 +4,7 @@
 Design targets (see README.md):
   * runs on a 1 GB RAM phone (Termux/Android) and on any PC, same code;
   * the Python server itself uses only the standard library (~20 MB RAM) —
-    model weights live in the llama.cpp engine — in-process (PocketPal-style,
+    model weights live in the llama.cpp engine — in-process (Saathi Pal-style,
     via llama-cpp-python) when available, else a memory-mapped llama-server;
   * greetings, pure math, simple facts and premise corrections are answered
     instantly WITHOUT booting llama-server (the old app cold-booted a 4B
@@ -58,7 +58,7 @@ except ValueError:
     PORT = 8080
 CTX_SIZE = os.environ.get("ARGON_CTX", "1024")
 
-# Runtime settings edited from the Settings page (PocketPal-style cards).
+# Runtime settings edited from the Settings page (Saathi Pal-style cards).
 # ctx/mlock/mmap/repack apply to the next llama-server launch.
 SETTINGS = {
     "ctx": int(CTX_SIZE) if str(CTX_SIZE).isdigit() else 1024,
@@ -71,10 +71,10 @@ SETTINGS = {
     "gen": {},        # global generation defaults (filled below)
 }
 
-# --- Generation settings (PocketPal-style, per-pal overrides + global) ---
+# --- Generation settings (Saathi Pal-style, per-pal overrides + global) ---
 # GEN_DEFAULTS mirrors the behaviour before Pals existed (temp 0.3,
 # max_tokens 256) so "No Pal" chats are unchanged. GEN_SYSTEM_DEFAULTS are
-# PocketPal's factory values, used by "Reset to System Defaults".
+# Saathi Pal's factory values, used by "Reset to System Defaults".
 GEN_DEFAULTS = {
     "n_predict": 256, "include_thinking": True, "temperature": 0.3,
     "top_k": 40, "top_p": 0.95, "min_p": 0.05,
@@ -893,7 +893,7 @@ def _history_conn() -> sqlite3.Connection:
         "  created_at REAL NOT NULL);"
         "CREATE INDEX IF NOT EXISTS idx_pal_docs_pal ON pal_docs(pal_id, id);"
     )
-    # seed one example pal on first run (PocketPal-style "Pip")
+    # seed one example pal on first run (Saathi Pal-style "Pip")
     if conn.execute("SELECT COUNT(*) FROM pals").fetchone()[0] == 0:
         now = time.time()
         conn.execute(
@@ -930,7 +930,7 @@ def _coerce_chat_id(value) -> int | None:
 
 
 # ------------------------------------------------------------------- pals --
-# Named personas (PocketPal-style): system prompt, greeting, suggested
+# Named personas (Saathi Pal-style): system prompt, greeting, suggested
 # prompts, colour, talents (which instant features apply) and optional
 # per-pal generation settings (gen NULL = inherit the global defaults).
 
@@ -1070,7 +1070,7 @@ def delete_pal(pal_id) -> bool:
 
 
 # ------------------------------------------------------------- pal knowledge --
-# PocketPal-style "Pal Knowledge": documents attached to a pal (PDF, Word,
+# Saathi Pal-style "Pal Knowledge": documents attached to a pal (PDF, Word,
 # txt, markdown). Text is extracted and chunked into the local DB; at chat
 # time the chunks most relevant to the prompt join the pal's system context.
 
@@ -1514,7 +1514,7 @@ def branch_chat(chat_id: int, message_id: int | None) -> dict | None:
 
 
 def duplicate_chat(chat_id: int) -> dict | None:
-    """Copy a whole chat (PocketPal "Duplicate chat history")."""
+    """Copy a whole chat (Saathi Pal "Duplicate chat history")."""
     conn = _history_conn()
     try:
         row = conn.execute("SELECT title FROM chats WHERE id = ?",
@@ -1955,8 +1955,8 @@ def _find_libllama_dirs() -> list[str]:
         except OSError:
             return False
 
-    def _pocketpal_usable(d: str) -> bool:
-        """PocketPal's librnllama must export the core llama.cpp C API
+    def _saathi_engine_usable(d: str) -> bool:
+        """Saathi Pal's librnllama must export the core llama.cpp C API
         that llama-cpp-python binds. If it loads but symbols are
         missing, skip it and keep the wheel library. If it cannot be
         loaded here at all (fake/wrong-arch file), don't block."""
@@ -1977,14 +1977,14 @@ def _find_libllama_dirs() -> list[str]:
                     "llama_model_free")
         return all(hasattr(lib, s) for s in required)
 
-    # 0) PocketPal engine first (bundled copy of PocketPal 1.25.1's
-    #    librnllama llama.cpp build — see pocketpal-engine/ENGINE.md).
+    # 0) Saathi Pal engine first (bundled copy of PocketPal 1.25.1's
+    #    librnllama llama.cpp build — see saathi-engine/ENGINE.md).
     #    Disable with ARGON_NO_POCKETPAL_ENGINE=1.
     if not os.environ.get("ARGON_NO_POCKETPAL_ENGINE"):
         for entry in sys.path:
             root = os.path.abspath(entry) if entry else os.getcwd()
-            cand = os.path.join(root, "pocketpal")
-            if _dir_has_lib(cand) and _pocketpal_usable(cand):
+            cand = os.path.join(root, "saathi-engine")
+            if _dir_has_lib(cand) and _saathi_engine_usable(cand):
                 seen.add(cand)
                 found.append(cand)
                 return found
@@ -2096,7 +2096,7 @@ def _llama_cpp_importable() -> bool:
 
 def _has_llama_cpp() -> bool:
     """True when the llama-cpp-python bindings (the same native llama.cpp
-    library PocketPal embeds inside its app) are importable and the user
+    library bundled inside the app) are importable and the user
     has not forced the external llama-server binary."""
     if _engine_pref() == "server":
         return False
@@ -2109,7 +2109,7 @@ def _engine_kind(has_local=None, has_binary=None) -> str:
     if has_binary is None:
         has_binary = bool(_find_llama_bin())
     if has_local:
-        return "llama.cpp in-process (PocketPal-style)"
+        return "llama.cpp in-process (Saathi Pal-style)"
     if has_binary:
         return "llama-server"
     return "instant"
@@ -2117,7 +2117,7 @@ def _engine_kind(has_local=None, has_binary=None) -> str:
 
 def _local_llama_instance(base: str, path: str):
     """Load (once) the GGUF into this process via llama.cpp — the
-    PocketPal way: engine and app in one process, no server binary.
+    Saathi way: engine and app in one process, no server binary.
     When a vision projector (mmproj) sits next to the model, the
     instance gets a multimodal chat handler so photos work too."""
     global _local_llama, _local_llama_key, _loaded_file
@@ -2197,7 +2197,7 @@ def _find_llama_bin() -> str | None:
     candidates = [env] if env else []
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     home = os.path.expanduser("~")
-    # Bundled engine shipped inside the PC zip (PocketPal-style: the app
+    # Bundled engine shipped inside the PC zip (Saathi Pal-style: the app
     # distro carries its own llama-server per platform — no pip install).
     bundled_sub = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
     candidates.append(os.path.join(BASE_DIR, "bin", bundled_sub, exe))
@@ -2444,7 +2444,7 @@ def ensure_llama() -> tuple[bool, str | None, str | None]:
         base = os.path.basename(path)
         mmproj = _find_mmproj(path)
         if _has_llama_cpp():
-            # PocketPal-style: run llama.cpp in-process (same process as
+            # Saathi Pal-style: run llama.cpp in-process (same process as
             # the app) instead of spawning a llama-server binary.
             if _llama_proc is not None and _llama_proc.poll() is None:
                 _stop_llama_locked()
@@ -3241,7 +3241,7 @@ def status_view() -> dict:
 
 
 # ---------------------------------------------------------- Hugging Face --
-# PocketPal-style model browser: search any GGUF repo on HF and download
+# Saathi Pal-style model browser: search any GGUF repo on HF and download
 # straight into MODELS_DIR (proxied server-side; the optional HF token,
 # if set, is sent only to huggingface.co).
 
@@ -3606,7 +3606,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .bench-head{display:flex;justify-content:space-between;align-items:center}
   .bench-grid{display:grid;grid-template-columns:1fr 1fr;gap:.7rem;background:#141414;border-radius:.7rem;padding:.8rem;margin-top:.7rem}
   .bench-num{font-size:1.25rem;font-weight:700;color:#eee}
-  /* pals + generation sheets (PocketPal-style, dark) */
+  /* pals + generation sheets (Saathi Pal-style, dark) */
   #palBar{display:flex;align-items:center;gap:.5rem;padding:.35rem .8rem 0}
   #palBtn{background:#1d1d1d;border:1px solid #333;color:#ccc;border-radius:999px;padding:.3rem .7rem;font-size:.8rem;cursor:pointer}
   .pal-dot{display:inline-block;width:12px;height:12px;border-radius:50%;border:1px solid #555;vertical-align:-1px;margin-right:.35rem}
@@ -3647,7 +3647,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .sheet-foot .grow{flex:1}
   .html-preview{width:100%;height:260px;border:1px solid #333;border-radius:.6rem;background:#fff;margin:.3rem 0}
   .inherit-banner{display:flex;align-items:center;gap:.5rem;width:100%;background:#262626;border:1px solid #333;color:#ddd;border-radius:.7rem;padding:.6rem .8rem;cursor:pointer;margin-bottom:.6rem}
-  /* PocketPal parity pass: drawer, header, composer, models, benchmark */
+  /* Saathi Pal parity pass: drawer, header, composer, models, benchmark */
   .side-nav{margin:.3rem 0 .7rem;border-bottom:1px solid #2c2c2c;padding-bottom:.6rem}
   .nav-ico{width:1.7rem;text-align:center;flex:none;font-size:1.05rem}
   .nav-btn{gap:.2rem}
@@ -4261,7 +4261,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="backdrop hidden" id="hfSheet">
   <div class="sheet">
     <div class="sheet-head"><h3>Browse Hugging Face</h3><button type="button" class="ghost" id="hfClose" aria-label="Close"><svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
-    <p class="muted">Search any GGUF model on Hugging Face and download it straight into Saathi Pal — the PocketPal way. When a vision (VL) repo has an mmproj projector next to the model, it downloads automatically too, so photo chat just works.</p>
+    <p class="muted">Search any GGUF model on Hugging Face and download it straight into Saathi Pal — the easy way. When a vision (VL) repo has an mmproj projector next to the model, it downloads automatically too, so photo chat just works.</p>
     <label class="lbl" for="hfQuery">Search models</label>
     <div class="rowline"><input class="text-input grow" id="hfQuery" type="text" placeholder="e.g. qwen3 gguf" autocomplete="off"><button id="hfSearchBtn" type="button">Search</button></div>
     <div id="hfResults" style="margin-top:.6rem"></div>
@@ -4676,7 +4676,7 @@ const micBtn = $('micBtn');
    the Kotlin bridge (window.SaathiVoice) runs the system recognizer for
    listening and the system TTS for speaking, calling back into
    __saathiSpeechFinal / __saathiSpeakEnd. On PC browsers the Web Speech
-   API below is used instead. PocketPal-style hands-free voice mode:
+   API below is used instead. Saathi Pal-style hands-free voice mode:
    speak -> auto-send -> hear the reply -> listen again. */
 function nativeVoice() { return window.SaathiVoice || null; }
 window.__saathiSpeechFinal = text => {
@@ -5409,7 +5409,7 @@ async function openChat(id) {
 }
 
 /* ---------------- models view ---------------- */
-/* ---------------- models view (PocketPal-style) ---------------- */
+/* ---------------- models view (Saathi Pal-style) ---------------- */
 let modelsDataCache = null;
 let modelsFilter = {hf: true, downloaded: true, group: false};
 let hiddenModels = new Set();
@@ -5761,7 +5761,7 @@ $('sForgetPersonal').onclick = async () => {
   loadPersonal(); refreshStatus();
 };
 
-/* ---------------- PocketPal-style settings ---------------- */
+/* ---------------- Saathi Pal-style settings ---------------- */
 const storeGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (_) { return d; } };
 const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
 function autoNavOn() { const el = $('sAutoNav'); return !!(el && el.checked); }
@@ -6326,7 +6326,7 @@ $('genSave') && ($('genSave').onclick = async () => {
 });
 loadPals();
 
-/* ---------------- PocketPal chat header & composer ---------------- */
+/* ---------------- Saathi Pal chat header & composer ---------------- */
 function downloadJSON(obj, filename) {
   const blob = new Blob([JSON.stringify(obj, null, 2)], {type: 'application/json'});
   const a = document.createElement('a');
@@ -6652,7 +6652,7 @@ function benchFmt(ms) {
   if (s < 60) return s.toFixed(1) + 's';
   return Math.floor(s / 60) + 'm ' + Math.floor(s % 60) + 's';
 }
-/* ---------------- benchmark (PocketPal-style) ---------------- */
+/* ---------------- benchmark (Saathi Pal-style) ---------------- */
 let benchRamTotalMb = null, benchModelSizes = {};
 function benchReadList() {
   try { return JSON.parse(localStorage.getItem('saathi_bench') || '[]'); } catch (_) { return []; }
@@ -6851,7 +6851,7 @@ $('bStart') && ($('bStart').onclick = async () => {
 });
 
 /* ---------------- photo attach (vision chat) ----------------
-   PocketPal-style: attach a photo, ask about it. The image is downscaled
+   Saathi Pal-style: attach a photo, ask about it. The image is downscaled
    on-device and sent with the next message; a vision (VL) model +
    projector must be the active model for the reply to look at it. */
 let attachedPhoto = null;

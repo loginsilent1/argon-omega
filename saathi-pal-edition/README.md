@@ -1,4 +1,4 @@
-# Saathi Pal — PocketPal-style edition
+# Saathi Pal — Saathi Pal-style edition
 
 A copy of the full Saathi Pal app — **frontend and backend** — reorganized
 the PocketPal way (separate UI folder + server folder) and **rebranded**:
@@ -6,7 +6,7 @@ crimson Saathi accent on deep navy, new title/favicon, edition docs. The
 original app in the repo root is **unchanged**; this folder is a parallel
 copy you can modify freely.
 
-> Built from this project's own PocketPal-style code (drawer navigation,
+> Built from this project's own Saathi Pal-style code (drawer navigation,
 > grouped Settings cards, stats bars, model catalog, in-app engine). The
 > PocketPal name/trademark belongs to its owner; this edition is not
 > affiliated with PocketPal — it just borrows the layout style, like the
@@ -15,7 +15,7 @@ copy you can modify freely.
 ## Layout
 
 ```
-saathi-pal-pocketpal/
+saathi-pal-edition/
 ├── frontend/            ← the UI (split out of the old single file)
 │   ├── index.html       page shell (chat, pals, models, settings…)
 │   ├── styles.css       crimson-on-navy Saathi theme
@@ -46,8 +46,8 @@ to the built-in copy of the page kept inside `server.py`.
 Rebuilt automatically on every push and published to the rolling
 `edition-latest` release:
 
-- [PocketPal-style edition APK](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal.apk) (Android, arm64) — same app id + signing key as the original Saathi Pal APK, so it installs as an update/replacement.
-- [PocketPal-style edition PC zip](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-pocketpal-pc.zip) (Windows/Linux/macOS, engine bundled under `backend/bin/<platform>/`).
+- [Saathi Pal-style edition APK](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-edition.apk) (Android, arm64) — same app id + signing key as the original Saathi Pal APK, so it installs as an update/replacement.
+- [Saathi Pal-style edition PC zip](https://github.com/loginsilent1/argon-omega/releases/download/edition-latest/saathi-pal-edition-pc.zip) (Windows/Linux/macOS, engine bundled under `backend/bin/<platform>/`).
 
 ## Run
 

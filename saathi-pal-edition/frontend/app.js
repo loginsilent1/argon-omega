@@ -1,4 +1,4 @@
-// Saathi Pal — PocketPal-style edition (frontend/app.js)
+// Saathi Pal — edition frontend (app.js)
 // Extracted from the original single-file app; logic unchanged,
 // only the accent palette was rebranded to crimson.
 const $ = id => document.getElementById(id);
@@ -298,7 +298,7 @@ const micBtn = $('micBtn');
    the Kotlin bridge (window.SaathiVoice) runs the system recognizer for
    listening and the system TTS for speaking, calling back into
    __saathiSpeechFinal / __saathiSpeakEnd. On PC browsers the Web Speech
-   API below is used instead. PocketPal-style hands-free voice mode:
+   API below is used instead. Saathi Pal-style hands-free voice mode:
    speak -> auto-send -> hear the reply -> listen again. */
 function nativeVoice() { return window.SaathiVoice || null; }
 window.__saathiSpeechFinal = text => {
@@ -1031,7 +1031,7 @@ async function openChat(id) {
 }
 
 /* ---------------- models view ---------------- */
-/* ---------------- models view (PocketPal-style) ---------------- */
+/* ---------------- models view (Saathi Pal-style) ---------------- */
 let modelsDataCache = null;
 let modelsFilter = {hf: true, downloaded: true, group: false};
 let hiddenModels = new Set();
@@ -1383,7 +1383,7 @@ $('sForgetPersonal').onclick = async () => {
   loadPersonal(); refreshStatus();
 };
 
-/* ---------------- PocketPal-style settings ---------------- */
+/* ---------------- Saathi Pal-style settings ---------------- */
 const storeGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (_) { return d; } };
 const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
 function autoNavOn() { const el = $('sAutoNav'); return !!(el && el.checked); }
@@ -1948,7 +1948,7 @@ $('genSave') && ($('genSave').onclick = async () => {
 });
 loadPals();
 
-/* ---------------- PocketPal chat header & composer ---------------- */
+/* ---------------- Saathi Pal chat header & composer ---------------- */
 function downloadJSON(obj, filename) {
   const blob = new Blob([JSON.stringify(obj, null, 2)], {type: 'application/json'});
   const a = document.createElement('a');
@@ -2274,7 +2274,7 @@ function benchFmt(ms) {
   if (s < 60) return s.toFixed(1) + 's';
   return Math.floor(s / 60) + 'm ' + Math.floor(s % 60) + 's';
 }
-/* ---------------- benchmark (PocketPal-style) ---------------- */
+/* ---------------- benchmark (Saathi Pal-style) ---------------- */
 let benchRamTotalMb = null, benchModelSizes = {};
 function benchReadList() {
   try { return JSON.parse(localStorage.getItem('saathi_bench') || '[]'); } catch (_) { return []; }
@@ -2473,7 +2473,7 @@ $('bStart') && ($('bStart').onclick = async () => {
 });
 
 /* ---------------- photo attach (vision chat) ----------------
-   PocketPal-style: attach a photo, ask about it. The image is downscaled
+   Saathi Pal-style: attach a photo, ask about it. The image is downscaled
    on-device and sent with the next message; a vision (VL) model +
    projector must be the active model for the reply to look at it. */
 let attachedPhoto = null;

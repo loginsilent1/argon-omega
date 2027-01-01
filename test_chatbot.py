@@ -186,8 +186,8 @@ class ModelResolutionTest(unittest.TestCase):
 class EngineKindTest(unittest.TestCase):
     def test_engine_kind_preference_order(self):
         # PocketPal-style in-process first, then the server binary, then instant
-        self.assertEqual(app._engine_kind(True, True), "llama.cpp in-process (PocketPal-style)")
-        self.assertEqual(app._engine_kind(True, False), "llama.cpp in-process (PocketPal-style)")
+        self.assertEqual(app._engine_kind(True, True), "llama.cpp in-process (Saathi Pal-style)")
+        self.assertEqual(app._engine_kind(True, False), "llama.cpp in-process (Saathi Pal-style)")
         self.assertEqual(app._engine_kind(False, True), "llama-server")
         self.assertEqual(app._engine_kind(False, False), "instant")
 
@@ -745,7 +745,7 @@ class LiveServerTest(unittest.TestCase):
         data = json.loads(body)
         self.assertTrue(data["ok"])
         self.assertIn("llama_version", data)
-        self.assertIn(data["engine"], ("llama.cpp in-process (PocketPal-style)",
+        self.assertIn(data["engine"], ("llama.cpp in-process (Saathi Pal-style)",
                                         "llama-server", "instant"))
         self.assertIsInstance(data["llama_cpp_local"], bool)
         self.assertEqual(data["installed"], [])
@@ -2359,26 +2359,26 @@ class EditionPackaging46Test(unittest.TestCase):
     def test_workflow_publishes_edition_release(self):
         wf = self._read_rel(".github/workflows/build-apk.yml")
         self.assertIn("tag_name: edition-latest", wf)
-        self.assertIn("saathi-pal-pocketpal.apk", wf)
-        self.assertIn("saathi-pal-pocketpal-pc.zip", wf)
+        self.assertIn("saathi-pal-edition.apk", wf)
+        self.assertIn("saathi-pal-edition-pc.zip", wf)
 
     def test_edition_apk_built_from_backend_server(self):
         wf = self._read_rel(".github/workflows/build-apk.yml")
-        self.assertIn("Build PocketPal-style edition APK", wf)
-        self.assertIn("saathi-pal-pocketpal/backend/server.py", wf)
+        self.assertIn("Build Saathi Pal-style edition APK", wf)
+        self.assertIn("saathi-pal-edition/backend/server.py", wf)
         self.assertIn("edition app.py rebranded", wf)
 
     def test_edition_zip_bundles_frontend_and_engines(self):
         wf = self._read_rel(".github/workflows/build-apk.yml")
-        self.assertIn("Build PocketPal-style edition PC zip", wf)
-        self.assertIn("saathi-pal-pocketpal-edition/backend/bin/windows/llama-server.exe", wf)
-        self.assertIn("test -f saathi-pal-pocketpal-edition/frontend/index.html", wf)
+        self.assertIn("Build Saathi Pal-style edition PC zip", wf)
+        self.assertIn("saathi-pal-edition/backend/bin/windows/llama-server.exe", wf)
+        self.assertIn("test -f saathi-pal-edition/frontend/index.html", wf)
 
     def test_readmes_link_edition_downloads(self):
-        for rel in ["README.md", "saathi-pal-pocketpal/README.md"]:
-            self.assertIn("releases/download/edition-latest/saathi-pal-pocketpal.apk",
+        for rel in ["README.md", "saathi-pal-edition/README.md"]:
+            self.assertIn("releases/download/edition-latest/saathi-pal-edition.apk",
                           self._read_rel(rel), rel)
-            self.assertIn("releases/download/edition-latest/saathi-pal-pocketpal-pc.zip",
+            self.assertIn("releases/download/edition-latest/saathi-pal-edition-pc.zip",
                           self._read_rel(rel), rel)
 
 
@@ -2517,14 +2517,14 @@ class PocketPalEngine48Test(unittest.TestCase):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel)
 
     def test_pocketpal_engine_libs_in_repo(self):
-        lib = self._root("pocketpal-engine/arm64-v8a/librnllama.so")
+        lib = self._root("saathi-engine/arm64-v8a/librnllama.so")
         self.assertTrue(os.path.isfile(lib))
         self.assertGreater(os.path.getsize(lib), 10_000_000)
         with open(lib, "rb") as fh:
             self.assertEqual(fh.read(4), b"\x7fELF")
         self.assertTrue(os.path.isfile(
-            self._root("pocketpal-engine/arm64-v8a/libc++_shared.so")))
-        self.assertTrue(os.path.isfile(self._root("pocketpal-engine/ENGINE.md")))
+            self._root("saathi-engine/arm64-v8a/libc++_shared.so")))
+        self.assertTrue(os.path.isfile(self._root("saathi-engine/ENGINE.md")))
 
     def test_workflow_refreshes_engine_from_native_apk(self):
         """Task #52: the build-apk job runs after the native job and
@@ -2536,13 +2536,30 @@ class PocketPalEngine48Test(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             wf = fh.read()
         self.assertIn("needs: build-pocketpal-native", wf)
-        self.assertIn("Refresh PocketPal engine from newest native APK", wf)
+        self.assertIn("Refresh Saathi Pal engine from newest native APK", wf)
         self.assertIn("releases/download/edition-latest/saathi-pal-native.apk", wf)
         self.assertIn("librnllama.so", wf)
 
+    def test_no_pocketpal_name_in_app_ui_or_workflow(self):
+        """Task #53: the previous Saathi Pal app is fully rebranded —
+        no 'PocketPal' name anywhere in the shipped UI markup and no
+        old pocketpal-engine / saathi-pal-pocketpal paths left in CI
+        (folders are saathi-engine / saathi-pal-edition now). Internal
+        code identifiers and the factual provenance comment in app.py
+        may still mention PocketPal; user-visible text may not."""
+        self.assertNotIn("PocketPal", app.HTML_PAGE)
+        with open(self._root(".github/workflows/build-apk.yml"),
+                  encoding="utf-8") as fh:
+            wf = fh.read()
+        self.assertNotIn("pocketpal-engine", wf)
+        self.assertNotIn("saathi-pal-pocketpal", wf)
+        self.assertIn("saathi-engine/arm64-v8a/librnllama.so", wf)
+        self.assertTrue(os.path.isfile(
+            self._root("saathi-engine/arm64-v8a/librnllama.so")))
+
     def test_prepare_prefers_pocketpal_engine_dir(self):
         with tempfile.TemporaryDirectory() as td:
-            pp = os.path.join(td, "pocketpal")
+            pp = os.path.join(td, "saathi-engine")
             wheel = os.path.join(td, "llama_cpp", "lib")
             for d in (pp, wheel):
                 os.makedirs(d)
@@ -2572,11 +2589,11 @@ class PocketPalEngine48Test(unittest.TestCase):
         with open(self._root(".github/workflows/build-apk.yml"),
                   encoding="utf-8") as fh:
             wf = fh.read()
-        self.assertIn("pocketpal-engine/arm64-v8a/librnllama.so", wf)
-        self.assertIn("assets/chaquo/python/pocketpal/libllama.so", wf)
+        self.assertIn("saathi-engine/arm64-v8a/librnllama.so", wf)
+        self.assertIn("assets/chaquo/python/saathi-engine/libllama.so", wf)
         self.assertIn("jniLibs/arm64-v8a/libllama.so", wf)
-        self.assertIn("cp -r pocketpal-engine saathi-pal/pocketpal-engine", wf)
-        self.assertIn("saathi-pal-pocketpal-edition/pocketpal-engine", wf)
+        self.assertIn("cp -r saathi-engine saathi-pal/saathi-engine", wf)
+        self.assertIn("saathi-pal-edition/saathi-engine", wf)
 
 
 
@@ -2623,7 +2640,7 @@ class PocketPalCopy49Test(unittest.TestCase):
                   encoding="utf-8") as fh:
             wf = fh.read()
         self.assertIn("pocketpal-copy.zip", wf)
-        self.assertIn("Build PocketPal source copy zip", wf)
+        self.assertIn("Build Saathi Pal source copy zip", wf)
 
 
 

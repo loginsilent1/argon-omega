@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the PocketPal-style edition copy (saathi-pal-pocketpal/).
+"""Tests for the Saathi Pal-style edition copy (saathi-pal-edition/).
 
 File-based checks: the frontend/backend split, the Saathi rebrand, and
 the backend's /static/ serving. The live-server smoke run is done
@@ -47,7 +47,7 @@ class FrontendSplitTest(unittest.TestCase):
 class RebrandTest(unittest.TestCase):
     def test_title_and_favicon_rebranded(self):
         html = _read(os.path.join(FE, "index.html"))
-        self.assertIn("<title>Saathi Pal — PocketPal-style edition</title>", html)
+        self.assertIn("<title>Saathi Pal — edition</title>", html)
         self.assertIn('href="/static/logo.png"', html)
         self.assertIn('<meta name="theme-color" content="#10131f">', html)
 
@@ -82,7 +82,7 @@ class BackendCopyTest(unittest.TestCase):
         self.assertIn('"app.js": "text/javascript; charset=utf-8"', server)
         # built-in page kept as fallback
         self.assertIn("HTML_PAGE.encode", server)
-        self.assertIn("PocketPal-style edition", server)
+        self.assertIn("Saathi Pal (edition)", server)
 
     def test_start_scripts_point_at_backend(self):
         self.assertIn("backend", _read(os.path.join(HERE, "start.sh")))
