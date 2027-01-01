@@ -296,7 +296,7 @@ jobs:
           test -f saathi-pal-edition/backend/bin/windows/llama-server.exe
           test -f saathi-pal-edition/backend/bin/linux/llama-server
           test -f saathi-pal-edition/backend/bin/macos/llama-server
-          grep -q "Saathi Pal-style edition" saathi-pal-edition/frontend/index.html
+          grep -q "Saathi Pal — edition" saathi-pal-edition/frontend/index.html
           ls -la saathi-pal-edition/backend/bin/windows saathi-pal-edition/backend/bin/linux saathi-pal-edition/backend/bin/macos
           zip -qr saathi-pal-edition-pc.zip saathi-pal-edition
           ls -la saathi-pal-edition-pc.zip
